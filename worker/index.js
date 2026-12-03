@@ -227,7 +227,9 @@ async function route(req, env, ctx, url, p) {
     return json({ ok: true });
   }
   if (p === '/api/dr/rebuild' && M === 'POST') { if (!['NPA', 'AUDIT'].includes(user.orgType)) fail('FORBIDDEN', 'Not permitted'); return json(await L.rebuild()); }
-  if (p === '/api/export/audit.csv') return new Response(await L.auditCsv(user.id, url.searchParams.get('q')), { headers: { 'content-type': 'text/csv; charset=utf-8', 'content-disposition': 'attachment; filename="pcs-audit.csv"', ...SEC_HEADERS } });
+  if (p === '/api/export/audit.csv') { const r = unwrap(await L.exportAudit(user.id, Object.fromEntries(url.searchParams))); return new Response(r.csv, { headers: { 'content-type': 'text/csv; charset=utf-8', 'content-disposition': 'attachment; filename="pcs-audit.csv"', 'x-content-digest': r.digest, ...SEC_HEADERS } }); }
+  if (p === '/api/export/report.csv') { await A.rateLimit(env, `export:${user.id}`, 30, 60e3); const r = unwrap(await L.exportReport(user.id, Object.fromEntries(url.searchParams), 'csv')); return new Response(r.csv, { headers: { 'content-type': 'text/csv; charset=utf-8', 'content-disposition': `attachment; filename="${r.filename}"`, 'x-content-digest': r.digest, ...SEC_HEADERS } }); }
+  if (p === '/api/export/report-print' && M === 'POST') { await A.rateLimit(env, `export:${user.id}`, 30, 60e3); const b = await body(req); return json(unwrap(await L.exportReport(user.id, { id: b.id, from: b.from, to: b.to }, 'pdf'))); }
   if (p === '/api/q/integration') return json(await withDeliveryStatus(env, unwrap(await L.query(user.id, 'integration', {}))));
   if (p.startsWith('/api/q/')) return json(unwrap(await L.query(user.id, p.slice(7), Object.fromEntries(url.searchParams))));
   fail('NOT_FOUND', 'Not found');

@@ -53,7 +53,13 @@ export function createServerApi() {
     track: (ref) => call('GET', `/api/track?ref=${encodeURIComponent(ref)}`),
     reset: () => call('POST', '/api/reset'),
     rebuild: () => call('POST', '/api/dr/rebuild'),
-    async auditCsv() { const r = await fetch('/api/export/audit.csv', { headers: { authorization: `Bearer ${token}` } }); if (!r.ok) throw new Error('Export failed'); return r.text(); },
+    async auditCsv(params = {}) { const r = await fetch(`/api/export/audit.csv?${new URLSearchParams(Object.entries(params).filter(([, v]) => v != null && v !== ''))}`, { headers: { authorization: `Bearer ${token}` } }); if (!r.ok) throw new Error('Export failed'); return r.text(); },
+    async exportReport(params = {}, format = 'csv') {
+      if (format !== 'csv') return (await call('POST', '/api/export/report-print', params));
+      const r = await fetch(`/api/export/report.csv?${new URLSearchParams(Object.entries(params).filter(([, v]) => v != null && v !== ''))}`, { headers: { authorization: `Bearer ${token}` } });
+      if (!r.ok) { const d = await r.json().catch(() => ({})); throw Object.assign(new Error(d.error || 'Export failed'), { code: d.code }); }
+      return { csv: await r.text(), digest: r.headers.get('x-content-digest'), filename: (r.headers.get('content-disposition') || '').match(/filename="([^"]+)"/)?.[1] || 'pcs-report.csv' };
+    },
     subscribe(fn) { subs.add(fn); return () => subs.delete(fn); },
     live() { if (token && !ws) startLive(); },
   };

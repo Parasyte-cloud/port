@@ -45,6 +45,7 @@ export const PERMISSIONS = {
   'clock.advance':       ['NPA:admin'],
   'settings.update':     ['NPA:admin'],
   'customs.fx.set':      ['CUSTOMS:admin'],
+  'report.export':       ['*'],
 };
 
 // Which org type decides each service request type, and the SLA in hours (GUESS).

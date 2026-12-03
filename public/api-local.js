@@ -2,6 +2,7 @@
 // the command log is kept in this browser's localStorage so changes survive a reload.
 import { createEngine } from '../core/engine.js';
 import { makeQueries } from '../core/queries.js';
+import { reportCsv, auditCsv } from '../core/reports.js';
 import { buildSeed, DEMO_PASSWORD } from '../core/seed.js';
 import { hashPassword, sha256 } from '../core/sha256.js';
 
@@ -15,8 +16,9 @@ export function createLocalApi() {
   function boot(fresh) {
     const saved = fresh ? null : store.get();
     seedNow = saved?.seedNow || Date.now();
-    const { log } = buildSeed(seedNow); seedLen = log.length;
-    try { E.load(saved ? log.concat(saved.extra || []) : log); } catch (e) { console.warn('Saved showcase changes could not be replayed; starting fresh', e); E.load(log); store.set(null); }
+    const seed = buildSeed(seedNow); const { log } = seed; seedLen = log.length;
+    try { E.adopt(seed.engine); for (const r of saved?.extra || []) E.execute({ type: r.type, userId: r.userId, at: r.at, payload: r.payload }, { replay: true }); }
+    catch (e) { console.warn('Saved showcase changes could not be replayed; starting fresh', e); E.load(log); store.set(null); }
     persist();
   }
   const persist = () => store.set({ seedNow, extra: E.log.slice(seedLen) });
@@ -37,7 +39,9 @@ export function createLocalApi() {
     login: wrap((email, password) => {
       const lock = E.lockState(email, now()); if (lock) throw Object.assign(new Error(`Account locked until ${new Date(lock).toLocaleTimeString()} after repeated failures`), { code: 'LOCKED' });
       const u = E.findUserByEmail(email);
-      if (!u || !E.verifyPassword(u, password)) { run('auth.failed', null, { email }); throw Object.assign(new Error('Email or password is incorrect'), { code: 'AUTH' }); }
+      // Seeded staff accounts keep no credentials in the ledger (as on the shared server); in this showcase they use the published demo password.
+      const demoOk = u && !u.passwordHash && u.email.endsWith('@demo.pcs') && password === DEMO_PASSWORD;
+      if (!u || !(demoOk || E.verifyPassword(u, password))) { run('auth.failed', null, { email }); throw Object.assign(new Error('Email or password is incorrect'), { code: 'AUTH' }); }
       if (!u.active) throw Object.assign(new Error('User is deactivated'), { code: 'FORBIDDEN' });
       run('auth.login', u.id, { userId: u.id, channel: 'web' }); uid = u.id; try { sessionStorage.setItem('pcs.local.uid', uid); } catch {}
       return { userId: u.id };
@@ -45,17 +49,29 @@ export function createLocalApi() {
     logout() { uid = null; try { sessionStorage.removeItem('pcs.local.uid'); } catch {} },
     register: wrap((b) => run('org.register', null, { ...b, password: undefined, admin: { name: b.adminName, email: b.adminEmail, title: b.adminTitle, ...secret(b.password) } })),
     cmd: wrap((type, payload = {}) => {
+      if (/^(auth\.|system\.|security\.|report\.export$)/.test(type)) throw Object.assign(new Error('This action is reserved for the platform'), { code: 'FORBIDDEN' });
       let pl = payload, extra = {};
       if (type === 'user.create') { pl = { ...payload, ...secret(payload.password) }; delete pl.password; }
       if (type === 'org.register') { pl = { ...payload, admin: { name: payload.adminName, email: payload.adminEmail, ...secret(payload.password) } }; delete pl.password; }
       if (type === 'org.apikey.rotate') { const key = `pcs_${rand(24)}`; pl = { keyHash: sha256(key), keyPrefix: key.slice(0, 8) }; extra = { apiKey: key }; }
-      return { ...run(type, uid, pl), ...extra };
+      try { return { ...run(type, uid, pl), ...extra }; }
+      catch (e) { if (e.code === 'FORBIDDEN') { try { E.recordDenied({ type, userId: uid, at: now(), payload: pl }, e); } catch {} } throw e; }
     }),
     q: wrap((name, params = {}) => Q.run(uid ? E.actorFrom(uid) : null, name, params)),
     track: wrap((ref) => Q.run(null, 'track', { ref }) || { notFound: true }),
     reset: wrap(() => { boot(true); subs.forEach((f) => f({ type: 'reset' })); return { ok: true }; }),
     rebuild: wrap(() => { const t0 = performance.now(); const before = E.state.lastHash; const recs = E.log.slice(); E.load(recs); return { replayed: recs.length, ms: Math.round(performance.now() - t0), headBefore: before, headAfter: E.state.lastHash, identical: before === E.state.lastHash }; }),
-    auditCsv: wrap(() => { const { entries } = Q.run(E.actorFrom(uid), 'audit', { limit: 500 }); return ['n,at,actor,organisation,action,trace,summary,hash', ...entries.map((e) => [e.n, new Date(e.at).toISOString(), e.by.name, e.by.orgName || '', e.action, e.trace || '', e.summary, e.hash].map((v) => `"${String(v).replace(/"/g, '""')}"`).join(','))].join('\n'); }),
+    auditCsv: wrap((params = {}) => {
+      const a = Q.run(E.actorFrom(uid), 'audit', { ...params, limit: 5000 });
+      const out = auditCsv(a, { generatedBy: E.state.users[uid]?.name, params });
+      run('report.export', uid, { report: 'audit-trail', title: 'Audit trail extract', format: 'csv', rows: a.entries.length, digest: out.digest, from: params.from || null, to: params.to || null, auditHead: a.head });
+      return out.csv;
+    }),
+    exportReport: wrap((params = {}, format = 'csv') => {
+      const rep = Q.run(E.actorFrom(uid), 'report', params);
+      run('report.export', uid, { report: rep.id, title: rep.title, format, rows: rep.rows.length, digest: rep.digest, from: rep.from, to: rep.to, auditHead: rep.auditHead });
+      return { csv: format === 'csv' ? reportCsv(rep) : null, digest: rep.digest, filename: `pcs-${rep.id}-${new Date(rep.generatedAt).toISOString().slice(0, 10)}.csv` };
+    }),
     subscribe(fn) { subs.add(fn); return () => subs.delete(fn); },
   };
 }

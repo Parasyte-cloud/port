@@ -12,11 +12,12 @@
 import { DurableObject } from 'cloudflare:workers';
 import { createEngine, PcsError } from '../core/engine.js';
 import { makeQueries } from '../core/queries.js';
+import { reportCsv, auditCsv } from '../core/reports.js';
 import { buildSeed, DEMO_PASSWORD } from '../core/seed.js';
 import { syncDemoCredentials } from './auth.js';
 import { deliver } from './deliver.js';
 
-const CLIENT_BLOCKED = /^(auth\.|system\.)/; // only the server itself may write sign-in and system events
+const CLIENT_BLOCKED = /^(auth\.|system\.|security\.|report\.export$)/; // only the server itself may write sign-in, system, security and evidence-export events
 const toErr = (e) => ({ error: { code: e.code || 'INTERNAL', message: e instanceof PcsError || e.code ? e.message : 'Internal error', details: e.details } });
 
 export class Ledger extends DurableObject {
@@ -66,8 +67,17 @@ export class Ledger extends DurableObject {
       if (userId) { const u = this.E.state.users[userId]; if (!u) return toErr(new PcsError('AUTH', 'Unknown user')); }
       const before = this.E.state.notifications.length; const outBefore = this.E.state.outbox.length;
       let result; this.pending = null;
-      try { result = this.E.execute({ type, userId, at: this.E.now(Date.now()), payload }); }
-      catch (e) { this.metrics.commandErrors++; return toErr(e); }
+      const at = this.E.now(Date.now());
+      try { result = this.E.execute({ type, userId, at, payload }); }
+      catch (e) {
+        this.metrics.commandErrors++;
+        // A refused action is a security event: record it (append-only, persisted) before answering.
+        if (e.code === 'FORBIDDEN' && userId) {
+          try { this.pending = null; this.E.recordDenied({ type, userId, at, payload }, e); if (this.pending) await this.writeLog([this.pending]); }
+          catch (err) { console.error('could not record refused action', err); this.E.load(await this.readLog()); }
+        }
+        return toErr(e);
+      }
       const rec = this.pending;
       try { await this.writeLog([rec]); }
       catch (e) {
@@ -125,10 +135,20 @@ export class Ledger extends DurableObject {
       return { ok: true, users: Object.keys(this.E.state.users) };
     });
   }
-  auditCsv(userId, q) {
-    const { entries } = this.Q.run(this.E.actorFrom(userId), 'audit', { limit: 5000, q: q || '' });
-    const cell = (v) => { let s = String(v ?? ''); if (/^[=+\-@\t\r]/.test(s)) s = `'${s}`; return `"${s.replace(/"/g, '""')}"`; }; // CSV-injection safe
-    return ['n,at,actor,organisation,action,trace,summary,hash', ...entries.map((e) => [e.n, new Date(e.at).toISOString(), e.by.name, e.by.orgName || '', e.action, e.trace || '', e.summary, e.hash].map(cell).join(','))].join('\n');
+  // Evidence exports: the server computes the report, logs the export (who, what, digest) in the audit
+  // trail, then hands over the file. Clients cannot write report.export themselves.
+  async exportReport(userId, params = {}, format = 'csv') {
+    let rep; try { rep = this.Q.run(this.E.actorFrom(userId), 'report', params); } catch (e) { return toErr(e); }
+    const logged = await this.apply('report.export', userId, { report: rep.id, title: rep.title, format, rows: rep.rows.length, digest: rep.digest, from: rep.from, to: rep.to, auditHead: rep.auditHead }, { fromClient: false });
+    if (logged.error) return logged;
+    return { ok: true, result: { csv: format === 'csv' ? reportCsv(rep) : null, digest: rep.digest, filename: `pcs-${rep.id}-${new Date(rep.generatedAt).toISOString().slice(0, 10)}.csv` } };
+  }
+  async exportAudit(userId, params = {}) {
+    let a; try { a = this.Q.run(this.E.actorFrom(userId), 'audit', { ...params, limit: 5000 }); } catch (e) { return toErr(e); }
+    const out = auditCsv(a, { generatedBy: this.E.state.users[userId]?.name, params });
+    const logged = await this.apply('report.export', userId, { report: 'audit-trail', title: 'Audit trail extract', format: 'csv', rows: a.entries.length, digest: out.digest, from: params.from || null, to: params.to || null, auditHead: a.head }, { fromClient: false });
+    if (logged.error) return logged;
+    return { ok: true, result: { csv: out.csv, digest: out.digest } };
   }
   // Closes live connections of a user (sign-out everywhere, password reset, deactivation).
   kick(userId) { for (const ws of this.ctx.getWebSockets(`u:${userId}`)) { try { ws.close(4001, 'Signed out'); } catch {} } }
