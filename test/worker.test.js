@@ -119,7 +119,8 @@ test('two people on two devices complete steps 1-12 on one shipment, with live h
   A.token = tessTok;
   const sh = () => A.q('shipment', { id: blId });
   assert.equal((await sh()).bl.consigneeOrgId, orgs['Lagos Electronics Hub']);
-  const { lane } = await A.cmd('declaration.lodge', { blId, fobValueUsd: 200000, formMNo: 'MF20269999', cpc: '4000', originCountry: 'CN' });
+  // Declared value below the reference USD/kg puts it in a review lane, so Customs (not the payment) releases it.
+  const { lane } = await A.cmd('declaration.lodge', { blId, fobValueUsd: 60000, formMNo: 'MF20269999', cpc: '4000', originCountry: 'CN' });
   assert.ok((await sh()).declaration.reuse.prefilled >= 12);
 
   // 6. Arrival and discharge (Person 2).

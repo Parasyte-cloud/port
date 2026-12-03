@@ -1,6 +1,8 @@
 // Read models. Every query is scoped to what the caller's organisation is entitled to see.
 import * as R from './reference.js';
+import { sha256 } from './sha256.js';
 import { typeLabel } from './engine.js';
+import { makeReports, auditCategory, isNotable, AUDIT_CATEGORIES } from './reports.js';
 
 const HOUR = 3600e3;
 const avg = (a) => (a.length ? Math.round((a.reduce((x, y) => x + y, 0) / a.length) * 10) / 10 : null);
@@ -184,16 +186,52 @@ export function makeQueries(E) {
       const read = new Set(S().reads[a.userId] || []);
       return S().notifications.filter((n) => n.orgId === a.orgId).slice(-200).reverse().map((n) => ({ ...n, read: read.has(n.id) }));
     },
+    // Audit trail with search, filters and facets. Non-regulators see entries made by their organisation
+    // and entries on shipments they are party to; regulators and Audit see everything.
     audit(a, p = {}) {
-      let list = S().audit;
-      if (!sees.all(a)) { const traces = new Set(visibleBls(a).map((b) => `TRC-${b.blNo}`)); list = list.filter((e) => e.by.orgId === a.orgId || traces.has(e.trace)); }
+      let list = auditScope(a);
       if (p.trace) list = list.filter((e) => e.trace === p.trace);
-      if (p.q) { const q = p.q.toLowerCase(); list = list.filter((e) => (e.summary + ' ' + e.action + ' ' + (e.by.name || '') + ' ' + (e.by.orgName || '') + ' ' + (e.trace || '')).toLowerCase().includes(q)); }
+      if (p.q) { const q = String(p.q).toLowerCase(); list = list.filter((e) => (e.summary + ' ' + e.action + ' ' + (e.by.name || '') + ' ' + (e.by.orgName || '') + ' ' + (e.trace || '') + ' ' + (e.entity ? e.entity.id : '') + ' ' + e.hash).toLowerCase().includes(q)); }
       if (p.action) list = list.filter((e) => e.action.startsWith(p.action));
-      const total = list.length; const limit = Math.min(Number(p.limit) || 100, 500); const offset = Number(p.offset) || 0;
-      return { total, entries: list.slice().reverse().slice(offset, offset + limit), head: S().lastHash, scope: sees.all(a) ? 'full' : 'organisation' };
+      if (p.category) list = list.filter((e) => auditCategory(e.action) === p.category);
+      if (p.orgId) list = list.filter((e) => e.by.orgId === p.orgId);
+      if (p.userId) list = list.filter((e) => e.by.userId === p.userId);
+      if (p.actor === 'system') list = list.filter((e) => e.by.system);
+      if (p.entityType) list = list.filter((e) => e.entity?.type === p.entityType);
+      if (p.entityId) list = list.filter((e) => e.entity?.id === p.entityId);
+      if (p.notable === '1' || p.notable === true) list = list.filter(isNotable);
+      if (p.from) list = list.filter((e) => e.at >= Date.parse(p.from + 'T00:00:00Z'));
+      if (p.to) list = list.filter((e) => e.at < Date.parse(p.to + 'T00:00:00Z') + 24 * HOUR);
+      const facets = { category: {}, org: {} };
+      for (const e of list) { const c = auditCategory(e.action); facets.category[c] = (facets.category[c] || 0) + 1; if (e.by.orgName) facets.org[e.by.orgName] = (facets.org[e.by.orgName] || 0) + 1; }
+      const total = list.length; const limit = Math.min(Number(p.limit) || 100, 5000); const offset = Number(p.offset) || 0;
+      const entries = list.slice().reverse().slice(offset, offset + limit).map((e) => ({ ...e, category: auditCategory(e.action), notable: isNotable(e) }));
+      return { total, entries, head: S().lastHash, scope: sees.all(a) ? 'full' : 'organisation', facets, categories: AUDIT_CATEGORIES,
+        orgs: sees.all(a) ? Object.values(S().orgs).map((o) => ({ id: o.id, name: o.name })) : [{ id: a.orgId, name: a.orgName }] };
+    },
+    // One entry with its proof: the stored hash, a fresh re-computation and the links either side of it.
+    auditEntry(a, { n }) {
+      const e = S().audit[Number(n) - 1]; if (!e || !auditScope(a).includes(e)) return null;
+      const { hash, ...rest } = e; const recomputed = sha256(JSON.stringify(rest));
+      const next = S().audit[e.n];
+      return { ...e, category: auditCategory(e.action), proof: { recomputed, matches: recomputed === hash, prevMatches: e.n === 1 ? e.prev === 'GENESIS' : S().audit[e.n - 2].hash === e.prev, nextLinks: next ? next.prev === hash : null, nextN: next ? next.n : null },
+        command: E.log.find((r) => r.seq === e.cmdSeq) ? { seq: e.cmdSeq, type: e.cmdType } : null };
+    },
+    // Full history of one record (who changed what, when) across every command that touched it.
+    auditEntity(a, { type, id }) {
+      const list = auditScope(a).filter((e) => e.entity && e.entity.type === type && String(e.entity.id) === String(id));
+      return { type, id, entries: list.map((e) => ({ ...e, category: auditCategory(e.action) })) };
+    },
+    // Daily seals: the chain head at the end of each day. Publishing these outside the platform (e-mail to the
+    // regulator, a timestamping service) makes even a full rewrite of the chain detectable.
+    auditSeals(a) {
+      const days = new Map();
+      for (const e of S().audit) { const d = new Date(e.at).toISOString().slice(0, 10); const x = days.get(d) || { day: d, first: e.n, entries: 0 }; x.last = e.n; x.entries++; x.head = e.hash; days.set(d, x); }
+      return { seals: [...days.values()].reverse(), head: S().lastHash, entries: S().audit.length };
     },
     auditVerify(a) { return E.verifyAudit(); },
+    reports(a) { return { catalog: REP.catalog(a) }; },
+    report(a, p = {}) { return REP.run(a, p.id, p); },
     kpis(a) {
       const bls = visibleBls(a); const st = S();
       const closed = bls.filter((b) => b.kpi);
@@ -262,6 +300,13 @@ export function makeQueries(E) {
     return { blNo: bl.blNo, vessel: v.vesselName, voyageNo: v.voyageNo, port: R.PORTS[v.port].name, stage: bl.stage, milestones: bl.milestones, timeline, containers: bl.containerIds.map((id) => ({ no: S().containers[id].no, size: S().containers[id].size, status: S().containers[id].status })) };
   }
 
+  const REP = makeReports(E, { orgName, visibleBls, canSeeBl, sees });
+  function auditScope(a) {
+    if (sees.all(a)) return S().audit;
+    const traces = new Set(visibleBls(a).map((b) => `TRC-${b.blNo}`));
+    return S().audit.filter((e) => e.by.orgId === a.orgId || traces.has(e.trace));
+  }
+
   return {
     run(actor, name, params) {
       if (name === 'track') return track(params.ref);
@@ -270,5 +315,6 @@ export function makeQueries(E) {
       return fn(actor, params || {});
     },
     canSeeBl,
+    reports: REP,
   };
 }

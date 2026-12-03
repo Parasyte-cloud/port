@@ -149,7 +149,7 @@ test('RBAC and data scoping', () => {
 test('validation: ISO 6346, duplicate B/L, berth clash, manifest error aggregation', () => {
   const { E, ex, org } = world();
   assert.ok(validContainerNo('CSQU3054383')); assert.ok(!validContainerNo('CSQU3054384'));
-  const v = Object.values(E.state.voyages).find((x) => x.status === 'BERTH_ALLOCATED');
+  const v = Object.values(E.state.voyages).find((x) => x.status === 'BERTH_ALLOCATED' && x.shippingOrgId === org('Atlantic Meridian Lines'));
   try { ex('shipping@demo.pcs', 'manifest.submit', { voyageId: v.id, bls: [{ blNo: 'AMLU045W001', shipper: 'x', consignee: { name: 'y' }, description: 'd', hsCode: '9999', packages: 1, grossWeightKg: 10, containers: [{ no: 'CSQU3054384', size: '20' }] }] }); assert.fail(); }
   catch (e) { assert.equal(e.code, 'VALIDATION'); assert.ok(e.details.errors.length >= 3, JSON.stringify(e.details.errors)); }
   const planned = Object.values(E.state.voyages).find((x) => x.status === 'PLANNED');
@@ -175,4 +175,65 @@ test('login lockout after five failures', () => {
   for (let i = 0; i < 5; i++) ex(null, 'auth.failed', { email: 'customs@demo.pcs' }, 0.01);
   assert.ok(E.lockState('customs@demo.pcs', E.state.lastAt) > 0);
   assert.ok(E.verifyPassword(E.findUserByEmail('customs@demo.pcs'), DEMO_PASSWORD));
+});
+
+test('audit entries carry sealed before/after change sets, and editing one breaks the chain', () => {
+  const { E, ex } = world();
+  const sr = Object.values(E.state.services).find((s) => s.status === 'PENDING' && s.type === 'BERTH');
+  const v = E.state.voyages[sr.voyageId];
+  const free = ['APP-B03', 'APP-B05', 'APP-B06', 'APP-B01'].find((b) => !Object.values(E.state.voyages).some((o) => o.id !== v.id && o.berth === b && ['BERTH_ALLOCATED', 'ARRIVED'].includes(o.status) && o.eta < v.etd && v.eta < o.etd));
+  ex('npa.marine@demo.pcs', 'service.decide', { serviceId: sr.id, decision: 'approve', data: { berth: free } });
+  const e = E.state.audit.at(-1);
+  assert.equal(e.action, 'service.approved'); assert.equal(e.cmdType, 'service.decide');
+  assert.equal(e.changes.op, 'update');
+  assert.deepEqual(e.changes.fields.status, { from: 'PENDING', to: 'APPROVED' });
+  assert.ok(E.verifyAudit().ok);
+  e.changes.fields.status.to = 'REJECTED';
+  const r = E.verifyAudit(); assert.equal(r.ok, false); assert.equal(r.brokenAt, e.n);
+});
+
+test('refused actions are recorded as security events; rule changes need a reason', () => {
+  const { E, ex, uid } = world();
+  const bl = Object.values(E.state.bls)[0];
+  const cmd = { type: 'release.approve', userId: uid('forwarder@demo.pcs'), at: E.state.lastAt + 1000, payload: { blId: bl.id } };
+  let err; try { E.execute(cmd); } catch (e) { err = e; }
+  assert.equal(err.code, 'FORBIDDEN');
+  E.recordDenied(cmd, err);
+  const d = E.state.audit.at(-1);
+  assert.equal(d.action, 'security.denied'); assert.equal(d.by.userId, uid('forwarder@demo.pcs')); assert.equal(d.data.attempted, 'release.approve');
+  assert.throws(() => ex('npa.admin@demo.pcs', 'settings.update', { changes: { storageFreeDays: 4 } }), /reason/);
+  ex('npa.admin@demo.pcs', 'settings.update', { changes: { storageFreeDays: 4 }, reason: 'Tariff circular 7/2026' });
+  assert.equal(E.state.audit.at(-1).data.reason, 'Tariff circular 7/2026');
+  assert.deepEqual(E.state.audit.at(-1).changes.fields.storageFreeDays, { from: 3, to: 4 });
+  // The platform-only commands cannot be issued by a client role.
+  assert.ok(E.verifyAudit().ok);
+  const E2 = createEngine(); E2.load(E.log); assert.equal(E2.state.lastHash, E.state.lastHash, 'replay reproduces change sets and refusals exactly');
+});
+
+test('reports: scoped, reproducible digests, controls pass on the seeded data, exports logged', () => {
+  const { E, Q, q, ex, uid } = world();
+  const auditor = 'auditor@demo.pcs';
+  const cat = q(auditor, 'reports').catalog.map((r) => r.id);
+  assert.ok(cat.length >= 13);
+  for (const id of cat) { const r = q(auditor, 'report', { id }); assert.ok(Array.isArray(r.rows) && r.columns.length, id); assert.match(r.digest, /^[0-9a-f]{64}$/); }
+  const c = q(auditor, 'report', { id: 'controls', deep: '1' });
+  assert.deepEqual(c.rows.filter((x) => x.result === 'FAIL').map((x) => x.id), [], JSON.stringify(c.rows.filter((x) => x.result === 'FAIL')));
+  assert.equal(c.rows.find((x) => x.id === 'C02').result, 'PASS');
+  // Same records, same period: same digest.
+  assert.equal(q(auditor, 'report', { id: 'revenue' }).digest, q(auditor, 'report', { id: 'revenue' }).digest);
+  // A forwarder sees only its own invoices and cannot run the oversight reports.
+  const fwdOrg = E.findUserByEmail('forwarder@demo.pcs').orgId;
+  const rev = q('forwarder@demo.pcs', 'report', { id: 'revenue' });
+  assert.ok(rev.rows.length > 0 && rev.rows.length < q(auditor, 'report', { id: 'revenue' }).rows.length);
+  assert.ok(rev.rows.every((r) => r.payer === E.state.orgs[fwdOrg].name || r.beneficiary === E.state.orgs[fwdOrg].name));
+  assert.throws(() => q('forwarder@demo.pcs', 'report', { id: 'controls' }), /Port Authority and Audit/);
+  // Seeded data exercises the exception paths an auditor looks for.
+  const exc = q(auditor, 'report', { id: 'exceptions' });
+  for (const k of ['SLA breach', 'Gate refusal', 'Refused action', 'Payment declined', 'Request rejected']) assert.ok(exc.rows.some((r) => r.category === k), k);
+  assert.ok(Object.keys(E.state.users).length >= 80 && Object.keys(E.state.bls).length >= 70);
+  // Export is logged with the digest of what was exported.
+  const r = q(auditor, 'report', { id: 'sla' });
+  ex(auditor, 'report.export', { report: 'sla', title: r.title, format: 'csv', rows: r.rows.length, digest: r.digest, auditHead: r.auditHead });
+  assert.equal(E.state.audit.at(-1).data.digest, r.digest);
+  assert.ok(q(auditor, 'report', { id: 'evidence' }).rows.some((x) => x.digest === r.digest));
 });

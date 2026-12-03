@@ -64,7 +64,8 @@ Set `DEMO_MODE`, `SEED` and `APP_URL` in `wrangler.worker.jsonc`. The existing C
 | 10. Gate & cargo movement | Gate verification of pass + booked truck plate; mismatches refused and alerted; partial and full gate-out |
 | 11. Notifications | Event-driven notices to every concerned org, with simulated e-mail/SMS/webhook outbox; real-time push and hand-over pop-ups over WebSockets |
 | 12. Close & reporting | Delivery confirmation closes the shipment and records dwell, clearance and end-to-end KPIs; live KPI dashboard and stage bottleneck analysis |
-| Security, audit, transaction tracing | Every action written to a SHA-256 hash-chained audit trail with per-shipment trace IDs; chain verification; CSV export |
+| Security, audit, transaction tracing | Every action written to a SHA-256 hash-chained audit trail with per-shipment trace IDs, the command that caused it and a field-level before/after change set sealed into the hash; refused actions logged as security events; search by category, organisation, date, record and hash; per-entry proof and full record history; daily seals; CSV extract whose export is itself logged |
+| Reporting and continuous audit | 13 reports (shipments, clearance, dwell and storage exposure, vessel calls, SLA compliance, charges and settlement reconciliation, exception register, 15 automated control tests, user access review, privileged changes, security events, evidence exports, synopsis traceability), each scoped to the viewer, stamped with a SHA-256 content digest and the audit head, exportable to CSV or print-to-PDF |
 | HA / DR / monitoring | Append-only command log replays to an identical state (one-click DR drill replays the D1 log and proves it), D1 Time Travel point-in-time restore, `/api/health`, Prometheus `/api/metrics`, atomic commands |
 | Integration layer | API-key partner API (`/api/v1/*`), keys stored hashed, public tracking API |
 
@@ -75,6 +76,7 @@ core/          Isomorphic domain (runs in Node and the browser)
   engine.js    Commands, business rules, RBAC, audit chain, replay
   queries.js   Read models, scoped per organisation
   reference.js Org types, permissions, tariff, settings (GUESS values flagged)
+  reports.js   Reports, control tests, synopsis traceability, CSV with provenance
   seed.js      Drives the real engine through realistic interleaved scenarios
 worker/        Cloudflare Worker: index.js (API, sign-in), ledger.js (Durable Object), auth.js, crypto.js
 migrations/    D1 schema
@@ -106,3 +108,13 @@ The `dist/` folder is a ready static site: the whole platform runs in each teste
 To restrict testers, put the Pages URL behind Cloudflare Access (Zero Trust → Access → Applications → add the `*.pages.dev` hostname and allow testers' emails).
 
 If you change the source, run `npm ci && npm run build` and commit the new `dist/`, or set the Pages build command to `npm ci && npm run build`.
+
+## Audit model (what an auditor can rely on)
+
+- **One source of truth.** Commands are the only way to change state; the append-only command log replays to an identical state (control C02 proves it on demand).
+- **Sealed entries.** Each audit entry holds who (user, organisation, role), what (action, summary, record, trace ID, originating command), when, and the field-level before/after values of the record it concerns. Entries are buffered during a command and sealed into the SHA-256 chain only when it commits, so failed commands leave nothing behind.
+- **Refusals are evidence.** A command refused for role, organisation or account status is recorded as `security.denied` by the hosting layer (clients cannot write it).
+- **Evidence exports.** Report and audit exports are computed and logged by the server with the SHA-256 digest of their content and the audit head; re-generating a report over unchanged records reproduces its digest.
+- **Known limits.** The chain is tamper-evident, not tamper-proof: someone with database write access could rebuild it. Daily seals are shown in the app but not yet sent anywhere; publishing them externally (regulator e-mail, timestamping service) closes that gap. Hosted-server sign-in events are written by the sign-in service. Change sets cover the record named by each entry; secondary records touched by the same command are visible through their own entries or history.
+
+Commands logged before reasons were mandatory for rule changes still replay; control C12 lists any such change as an exception.

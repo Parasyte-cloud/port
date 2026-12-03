@@ -30,9 +30,12 @@ export function createEngine() {
   const listeners = new Set();
 
   // ---------------------------------------------------------------- helpers
+  let created = null; // ids minted by the command in progress (for create-vs-update in the audit change set)
   const nextId = (prefix, pad = 5) => {
     S.counters[prefix] = (S.counters[prefix] || 0) + 1;
-    return `${prefix}-${String(S.counters[prefix]).padStart(pad, '0')}`;
+    const id = `${prefix}-${String(S.counters[prefix]).padStart(pad, '0')}`;
+    if (created) created.add(id);
+    return id;
   };
   const token = (label, len = 8) => {
     const h = sha256(`${S.seed}|${S.seq}|${label}|${(S.counters.TOK = (S.counters.TOK || 0) + 1)}`);
@@ -72,17 +75,17 @@ export function createEngine() {
   function makeCtx(cmd, actor) {
     const at = cmd.at;
     const ctx = {
-      at, actor, result: {},
+      at, actor, result: {}, pendingAudit: [],
+      // Entries are buffered and sealed into the hash chain only when the command commits, so each entry
+      // can carry the before/after change set of the record it concerns (see sealAudit).
       audit(action, entity, summary, opts = {}) {
         const by = opts.system ? { system: true, name: 'PCS rules engine' } : actor
           ? { userId: actor.userId, name: actor.name, orgId: actor.orgId, orgName: actor.orgName, orgType: actor.orgType }
           : { name: String(cmd.type).startsWith('auth.') ? 'Sign-in service' : 'Public registration' };
-        const entry = {
-          n: S.audit.length + 1, cmdSeq: S.seq, at, by, action, entity, summary,
-          trace: opts.trace || null, data: opts.data || null, prev: S.lastHash,
-        };
-        entry.hash = sha256(JSON.stringify(entry));
-        S.lastHash = entry.hash; S.audit.push(entry);
+        ctx.pendingAudit.push({
+          n: S.audit.length + ctx.pendingAudit.length + 1, cmdSeq: S.seq, cmdType: cmd.type, at, by, action, entity, summary,
+          trace: opts.trace || null, data: opts.data || null,
+        });
       },
       notify(orgIds, title, body, ref, severity = 'info') {
         for (const orgId of new Set(orgIds.filter(Boolean))) {
@@ -417,6 +420,7 @@ export function createEngine() {
       const imo = String(p.imo).replace(/\D/g, '');
       if (!validImo(imo)) fail('VALIDATION', `IMO number ${p.imo} fails the check digit`);
       if (S.vessels[imo]) fail('DUPLICATE', 'Vessel already in the common registry');
+      created.add(imo);
       S.vessels[imo] = { imo, name: p.name.toUpperCase(), flag: p.flag || '', type: p.vesselType || 'Container ship', grt: Number(p.grt) || null, loa: Number(p.loa) || null, addedBy: ctx.actor.orgId, addedAt: ctx.at };
       ctx.audit('vessel.registered', { type: 'vessel', id: imo }, `Vessel ${p.name.toUpperCase()} (IMO ${imo}) added to the common registry`);
       ctx.result = { imo };
@@ -902,7 +906,7 @@ export function createEngine() {
     'clock.advance'(ctx, p) {
       const h = Number(p.hours); if (!(h > 0 && h <= 24 * 30)) fail('VALIDATION', 'Hours must be between 1 and 720');
       S.clockOffset += h * HOUR;
-      ctx.audit('clock.advanced', { type: 'system', id: 'clock' }, `Demo clock advanced by ${h}h (simulation only)`);
+      ctx.audit('clock.advanced', { type: 'system', id: 'clock' }, `Demo clock advanced by ${h}h (simulation only)${p.reason ? '. Reason: ' + String(p.reason).slice(0, 120) : ''}`);
     },
 
     // The valuation exchange rate is the Customs Service's to publish (it applies the CBN rate), not the Port Authority's.
@@ -927,7 +931,27 @@ export function createEngine() {
         if (typeof typed === 'number' && !(typed >= 0)) fail('VALIDATION', `${k} must be a non-negative number`);
         if (S.settings[k] !== typed) { diff[k] = { from: S.settings[k], to: typed }; S.settings[k] = typed; }
       }
-      ctx.audit('settings.updated', { type: 'system', id: 'settings' }, `Settings changed: ${Object.keys(diff).join(', ') || 'none'}`, { data: diff });
+      // Privileged change: a business reason is mandatory so the auditor can see why, not only what.
+      // (Commands logged before this rule existed still replay; control C12 lists them as exceptions.)
+      if (Object.keys(diff).length && !String(p.reason || '').trim() && !ctx.replay) fail('VALIDATION', 'Give the reason for changing these rules (it is kept in the audit trail)');
+      ctx.audit('settings.updated', { type: 'system', id: 'settings' }, `Settings changed: ${Object.keys(diff).join(', ') || 'none'}${p.reason ? '. Reason: ' + String(p.reason).slice(0, 200) : ''}`, { data: { diff, reason: p.reason ? String(p.reason).slice(0, 200) : null } });
+    },
+
+    // Platform-recorded refusal of a command (see recordDenied). Never accepted from a client.
+    'security.denied'(ctx, p) {
+      req(p, ['attempted', 'reason']);
+      const a = ctx.actor;
+      ctx.audit('security.denied', { type: 'user', id: a.userId }, `Refused ${p.attempted} for ${a.name} (${a.orgName}): ${p.reason}`, { data: { attempted: p.attempted, reason: p.reason, ref: p.ref || {} } });
+    },
+
+    // Chain of custody for evidence: every report export is logged with the digest of exactly what was exported.
+    'report.export'(ctx, p) {
+      req(p, ['report', 'digest', 'format']);
+      if (!/^[a-z][a-z0-9_-]{1,30}$/.test(p.report)) fail('VALIDATION', 'Unknown report');
+      if (!/^[0-9a-f]{64}$/.test(p.digest)) fail('VALIDATION', 'Digest must be a SHA-256 hex string');
+      const d = { report: p.report, title: String(p.title || p.report).slice(0, 120), format: String(p.format).slice(0, 10), rows: Number(p.rows) || 0, digest: p.digest, from: p.from || null, to: p.to || null, auditHead: String(p.auditHead || '').slice(0, 64) };
+      ctx.audit('report.exported', { type: 'report', id: p.report }, `${ctx.actor.name} exported “${d.title}” as ${d.format.toUpperCase()} (${d.rows} rows, digest ${d.digest.slice(0, 12)}…)`, { data: d });
+      ctx.result = { ok: true };
     },
   };
 
@@ -937,38 +961,146 @@ export function createEngine() {
     return s % 10 === Number(imo[6]);
   }
 
+  // ---------------------------------------------------------------- audit change sets (before/after)
+  // Before a command runs we keep a pre-image of every record its payload points at (and the records
+  // hanging off a shipment). After it commits, each audited record gets a field-level diff, or a
+  // "created" snapshot if the command minted it. Computed identically on live execution and on replay,
+  // so the sealed hashes reproduce exactly.
+  const ENTITY_COLL = { bl: 'bls', declaration: 'declarations', invoice: 'invoices', payment: 'payments', service: 'services', voyage: 'voyages', org: 'orgs', user: 'users', vessel: 'vessels', release: 'releaseOrders', gatepass: 'gatePasses', manifest: 'manifests' };
+  const REDACT = new Set(['passwordHash', 'salt', 'keyHash']);
+  function entityOf(type, id) {
+    if (type === 'system') return id === 'settings' ? S.settings : id === 'fx' ? S.fx : id === 'clock' ? { clockOffsetHours: S.clockOffset / HOUR } : null;
+    const coll = ENTITY_COLL[type]; return coll ? S[coll][id] : null;
+  }
+  function preImages(type, p, actor) {
+    const pre = new Map();
+    const keep = (t, id) => { const k = `${t}:${id}`; if (id == null || pre.has(k)) return; const e = entityOf(t, id); if (e) pre.set(k, JSON.stringify(e)); };
+    const keepBl = (bl, deep = true) => {
+      if (!bl) return; keep('bl', bl.id); if (!deep) return;
+      keep('declaration', bl.declarationId); keep('voyage', bl.voyageId); keep('release', bl.releaseOrderId);
+      bl.invoiceIds.forEach((i) => { keep('invoice', i); keep('payment', S.invoices[i]?.paymentId); });
+      bl.serviceIds.forEach((i) => keep('service', i));
+      bl.containerIds.forEach((c) => keep('gatepass', S.containers[c]?.gatePassId));
+    };
+    if (p.blId) keepBl(S.bls[p.blId]);
+    if (p.declarationId) keepBl(S.bls[S.declarations[p.declarationId]?.blId]);
+    if (p.serviceId) { const sr = S.services[p.serviceId]; if (sr) { keep('service', sr.id); if (sr.blId) keepBl(S.bls[sr.blId]); if (sr.voyageId) keep('voyage', sr.voyageId); } }
+    if (p.voyageId) { keep('voyage', p.voyageId); for (const b of Object.values(S.bls)) if (b.voyageId === p.voyageId) keepBl(b, type !== 'manifest.submit'); }
+    if (p.orgId) keep('org', p.orgId);
+    if (p.userId) keep('user', p.userId);
+    if (p.imo) keep('vessel', String(p.imo).replace(/\D/g, ''));
+    for (const i of p.invoiceIds || []) keepBl(S.bls[S.invoices[i]?.blId]);
+    for (const i of p.paymentIds || []) for (const inv of S.payments[i]?.invoiceIds || []) keepBl(S.bls[S.invoices[inv]?.blId]);
+    if (p.token) { const gp = Object.values(S.gatePasses).find((g) => g.token === String(p.token).toUpperCase().trim()); if (gp) keepBl(S.bls[gp.blId]); }
+    if (type === 'settings.update' || type === 'customs.fx.set') { keep('system', 'settings'); keep('system', 'fx'); }
+    if (type === 'clock.advance') keep('system', 'clock');
+    if (type === 'org.apikey.rotate' && actor) keep('org', actor.orgId);
+    return pre;
+  }
+  const short = (v) => {
+    if (v == null || typeof v === 'number' || typeof v === 'boolean') return v ?? null;
+    const str = typeof v === 'string' ? v : JSON.stringify(v);
+    return str.length > 160 ? str.slice(0, 157) + '…' : str;
+  };
+  const plain = (v) => v && typeof v === 'object' && !Array.isArray(v);
+  function diffOf(before, after) {
+    const out = {};
+    const walk = (a, b, path, depth) => {
+      for (const k of new Set([...Object.keys(a || {}), ...Object.keys(b || {})])) {
+        const key = path ? `${path}.${k}` : k;
+        if (REDACT.has(k)) { if (JSON.stringify(a?.[k]) !== JSON.stringify(b?.[k])) out[key] = { from: '[redacted]', to: '[redacted]' }; continue; }
+        const x = a ? a[k] : undefined, y = b ? b[k] : undefined;
+        if (JSON.stringify(x) === JSON.stringify(y)) continue;
+        if (depth < 2 && (plain(x) || plain(y)) && !(Array.isArray(x) || Array.isArray(y))) walk(plain(x) ? x : {}, plain(y) ? y : {}, key, depth + 1);
+        else if (Array.isArray(x) || Array.isArray(y)) {
+          const xs = Array.isArray(x) ? x : [], ys = Array.isArray(y) ? y : [];
+          out[key] = ys.length >= xs.length && xs.every((e, i) => JSON.stringify(e) === JSON.stringify(ys[i]))
+            ? { added: ys.slice(xs.length).slice(0, 10).map(short), count: { from: xs.length, to: ys.length } }
+            : { from: short(x), to: short(y) };
+        } else out[key] = { from: short(x), to: short(y) };
+      }
+    };
+    walk(before, after, '', 0);
+    return out;
+  }
+  function snapshotOf(e) {
+    const o = {};
+    for (const [k, v] of Object.entries(e)) { if (REDACT.has(k)) continue; if (v == null || typeof v !== 'object') o[k] = short(v); if (Object.keys(o).length >= 24) break; }
+    return o;
+  }
+  function sealAudit(ctx, pre) {
+    const seen = new Set();
+    for (const e of ctx.pendingAudit) {
+      let changes = null;
+      const ent = e.entity;
+      if (ent && ent.id != null) {
+        const k = `${ent.type}:${ent.id}`;
+        if (!seen.has(k)) {
+          seen.add(k);
+          const now = entityOf(ent.type, ent.id);
+          if (created.has(String(ent.id))) changes = now ? { op: 'create', after: snapshotOf(now) } : null;
+          else if (pre && pre.has(k) && now) { const d = diffOf(JSON.parse(pre.get(k)), now); changes = Object.keys(d).length ? { op: 'update', fields: d } : { op: 'none' }; }
+        }
+      }
+      const entry = { ...e, changes, prev: S.lastHash };
+      entry.hash = sha256(JSON.stringify(entry));
+      S.lastHash = entry.hash; S.audit.push(entry);
+    }
+  }
+
   // ---------------------------------------------------------------- execute
-  function execute(cmd, { replay = false } = {}) {
+  // Commands that are written by the platform itself and bypass role checks (the caller is not acting in a role).
+  const PLATFORM_CMDS = ['auth.failed', 'auth.login', 'auth.event', 'security.denied'];
+  function execute(cmd, { replay = false, trusted = false } = {}) {
     const handler = H[cmd.type]; if (!handler) fail('UNKNOWN', `Unknown command ${cmd.type}`);
     const at = Math.max(cmd.at || 0, S.lastAt);
     const actor = cmd.userId ? actorFrom(cmd.userId) : null;
-    if (cmd.type !== 'system.init' && !['auth.failed', 'auth.login', 'auth.event'].includes(cmd.type)) {
+    if (cmd.type !== 'system.init' && !PLATFORM_CMDS.includes(cmd.type)) {
       if (!allowed(cmd.type, actor)) fail('FORBIDDEN', `Your role is not permitted to perform ${cmd.type}`);
       if (actor && !actor.system) {
         if (!actor.user.active) fail('FORBIDDEN', 'User is deactivated');
         if (actor.org.status !== 'ACTIVE' && cmd.type !== 'notification.read') fail('FORBIDDEN', `Organisation is ${actor.org.status.toLowerCase()}`);
       }
     }
-    // Atomicity: snapshot mutable state; append-only arrays are truncated on failure.
+    // Atomicity: snapshot mutable state; append-only arrays are truncated on failure. Replay (and the trusted
+    // seed builder) re-applies commands that are known to have succeeded, so it skips the full copy.
     const lens = Object.fromEntries(APPEND_ONLY.map((k) => [k, S[k].length]));
-    const saved = {}; for (const k of Object.keys(S)) if (!APPEND_ONLY.includes(k)) saved[k] = S[k];
-    const snapshot = structuredClone(saved);
+    let snapshot = null;
+    if (!replay && !trusted) { const saved = {}; for (const k of Object.keys(S)) if (!APPEND_ONLY.includes(k)) saved[k] = S[k]; snapshot = structuredClone(saved); }
     const prevHash = S.lastHash;
+    const pre = preImages(cmd.type, cmd.payload || {}, actor);
     S.seq++;
+    created = new Set();
     const ctx = makeCtx({ ...cmd, at }, actor);
+    ctx.replay = replay;
     try {
       handler(ctx, cmd.payload || {});
+      sealAudit(ctx, pre);
     } catch (e) {
-      Object.assign(S, snapshot); S.lastHash = prevHash;
+      if (snapshot) Object.assign(S, snapshot); else S.seq--;
+      S.lastHash = prevHash;
       for (const k of APPEND_ONLY) S[k].length = lens[k];
+      created = null;
       throw e;
-    }
+    } finally { created = null; }
     S.lastAt = at;
     const record = { seq: S.seq, type: cmd.type, userId: cmd.userId || null, at, payload: cmd.payload || {} };
     log.push(record);
     if (!replay) for (const l of listeners) l(record, ctx.result);
     return ctx.result;
   }
+
+  // A refused attempt (wrong role, wrong organisation, deactivated user) is itself a security event. The
+  // failed command leaves no trace, so the hosting layer records the attempt with this platform command.
+  function recordDenied(cmd, err) {
+    if (!cmd.userId || !S.users[cmd.userId] || err?.code !== 'FORBIDDEN') return null;
+    const p = cmd.payload || {};
+    const ref = Object.fromEntries(['blId', 'declarationId', 'serviceId', 'voyageId', 'orgId', 'userId'].filter((k) => typeof p[k] === 'string').map((k) => [k, p[k].slice(0, 40)]));
+    return execute({ type: 'security.denied', userId: cmd.userId, at: cmd.at, payload: { attempted: String(cmd.type).slice(0, 60), reason: String(err.message).slice(0, 200), ref } });
+  }
+
+  // Take over the state of another engine instance that built it (the seed builder), instead of replaying.
+  function adopt(other) { S = other.state; log = other.log.slice(); }
 
   function load(records) {
     S = emptyState(); log = [];
@@ -987,7 +1119,7 @@ export function createEngine() {
   }
 
   return {
-    execute, load, verifyAudit, checklist, stageOf, actorFrom, allowed, valuation,
+    execute, load, adopt, verifyAudit, recordDenied, checklist, stageOf, actorFrom, allowed, valuation,
     get state() { return S; }, get log() { return log; },
     now: (real) => Math.max(real + S.clockOffset, S.lastAt),
     onCommit: (fn) => { listeners.add(fn); return () => listeners.delete(fn); },

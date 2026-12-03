@@ -53,7 +53,7 @@ function handoverToast(n, by) {
 let refreshT = null, pendingRefresh = false;
 function scheduleRefresh() { if (modalOpen()) { pendingRefresh = true; return; } clearTimeout(refreshT); refreshT = setTimeout(async () => { if (!S) return; try { S = await api.q('session'); } catch {} render(true); }, 150); }
 
-const route = () => { const h = decodeURIComponent(location.hash.slice(1)); const k = h.match(/^(invite|reset)\/(.+)$/); if (k) return { v: k[1], arg: k[2] }; const m = h.match(/^(bl|voyage)-(.+)$/); return m ? { v: m[1], arg: m[2] } : { v: h || 'home' }; };
+const route = () => { const h = decodeURIComponent(location.hash.slice(1)); const k = h.match(/^(invite|reset)\/(.+)$/); if (k) return { v: k[1], arg: k[2] }; const m = h.match(/^(bl|voyage|report)-(.+)$/); return m ? { v: m[1], arg: m[2] } : { v: h || 'home' }; };
 const go = (h) => { if (location.hash === '#' + h) render(); else location.hash = h; };
 
 async function render(soft) {
@@ -100,7 +100,7 @@ async function updateShell(active) {
   document.getElementById('nav').innerHTML = NAV.map(([g, items]) => {
     const vis = items.filter(([, , roles]) => navAllowed(roles)).filter(([k]) => !['config', 'fxrate'].includes(k) || S.user.admin);
     if (!vis.length) return '';
-    return `<div class="nav-group">${g}</div>` + vis.map(([k, l]) => `<a href="#${k}" class="${active === k || (active === 'bl' && k === 'shipments') || (active === 'voyage' && k === 'voyages') ? 'active' : ''}">${l}${k === 'home' && wq ? `<span class="count">${wq}</span>` : k === 'inbox' && S.unread ? `<span class="count">${S.unread}</span>` : ''}</a>`).join('');
+    return `<div class="nav-group">${g}</div>` + vis.map(([k, l]) => `<a href="#${k}" class="${active === k || (active === 'bl' && k === 'shipments') || (active === 'voyage' && k === 'voyages') || (active === 'report' && k === 'reports') ? 'active' : ''}">${l}${k === 'home' && wq ? `<span class="count">${wq}</span>` : k === 'inbox' && S.unread ? `<span class="count">${S.unread}</span>` : ''}</a>`).join('');
   }).join('');
   document.getElementById('rail').classList.remove('open');
 }
@@ -117,7 +117,7 @@ function renderLogin() {
       <h1>One platform for every port transaction, from manifest to gate-out.</h1>
       <p>Shipping lines, terminals, Customs, agencies, forwarders, banks and hauliers work on the same shipment record. Data is captured once, approvals run in parallel, payments are consolidated, and every action lands in a tamper-evident audit trail.</p>
       ${flowHtml(STEPS.map(([n, label, who]) => ({ n, label, who })))}
-      <p class="small">${demo ? 'Showcase build: seeded with 5 vessel calls, 17 bills of lading and 20 organisations. Payments, e-mail, SMS and partner systems are simulated.' : 'Access is by invitation. Your organisation administrator, or the Port Authority for new organisations, sends you a sign-in link.'}</p></section>
+      <p class="small">${demo ? 'Showcase build: seeded with about eight weeks of activity at Apapa, Tin Can and Onne: 17 vessel calls, about 80 bills of lading, 37 organisations and 85 users. Payments, e-mail, SMS and partner systems are simulated.' : 'Access is by invitation. Your organisation administrator, or the Port Authority for new organisations, sends you a sign-in link.'}</p></section>
     <section class="login-side">
       ${demo ? `<div><div class="eyebrow">Sign in as a demo participant</div><h2 style="margin-top:4px">Pick a role to see its work queue</h2><p class="muted small" style="margin:4px 0 0">Every role sees only its own shipments, actions and data. ${api.mode === 'server' ? 'Demo personas are shared by everyone testing this server, so you can hand work to a colleague on another device. ' : ''}Password for all demo users: <span class="mono">${esc(CFG.demoPassword || DEMO_PASSWORD)}</span></p></div>
       <div class="personas">${personas.map(([[name, email, title], o]) => `<button class="persona" data-act="persona" data-email="${esc(email)}"><b>${esc(ORG_TYPES[o.type].short)}${o.category ? ' · ' + esc(titleCase(o.category)) : ''}: ${esc(name)}</b><span>${esc(title)}, ${esc(o.name)}</span></button>`).join('')}</div>` : `<div><div class="eyebrow">${BRAND}</div><h2 style="margin-top:4px">Sign in</h2></div>`}
@@ -458,37 +458,91 @@ VIEWS.inbox = async () => {
 };
 ACT.readall = () => cmd('notification.read', { all: true }, 'All notifications marked read');
 
-VIEWS.audit = async () => {
-  const a = await api.q('audit', { q: view.auditQ || '', trace: view.auditTrace || '', limit: view.auditLimit || 100 });
-  return `${head('Audit trail', `${a.scope === 'full' ? 'Complete platform record.' : 'Entries for your organisation and its shipments.'} Each entry is chained to the previous one by SHA-256, so any edit or deletion breaks the chain and is detected.`, `<button class="btn" data-act="verify">Verify chain</button>${isType('NPA', 'AUDIT') ? '<button class="btn" data-act="rebuild">Disaster-recovery replay</button>' : ''}<button class="btn" data-act="csv">Export CSV</button>`)}
-  <div id="verify-out"></div>
-  <form class="row" data-form="auditf"><input name="q" id="f-aq" value="${esc(view.auditQ || '')}" placeholder="Search actions, people, organisations, B/L…" style="flex:1 1 260px" aria-label="Search audit"><input name="trace" id="f-at" value="${esc(view.auditTrace || '')}" placeholder="Trace, e.g. TRC-AMLU045W001" aria-label="Trace"><button class="btn">Filter</button>${view.auditQ || view.auditTrace ? '<button type="button" class="btn ghost" data-act="auditclear">Clear</button>' : ''}</form>
-  <div class="small muted">${a.total} entries · chain head <span class="hash">${esc(a.head)}</span></div>
-  <div class="table-wrap"><table><tr><th class="r">#</th><th>Time</th><th>Actor</th><th>Action</th><th>Summary</th><th>Trace</th><th>Hash</th></tr>${a.entries.map((e) => `<tr><td class="r mono small">${e.n}</td><td class="small" style="white-space:nowrap">${dt(e.at)}</td><td class="small">${esc(e.by.name)}${e.by.orgName ? `<div class="tiny muted">${esc(e.by.orgName)}</div>` : ''}</td><td class="mono tiny">${esc(e.action)}</td><td class="small">${esc(e.summary)}</td><td>${e.trace ? `<a href="#" class="mono tiny" data-act="trace" data-t="${esc(e.trace)}">${esc(e.trace)}</a>` : ''}</td><td class="hash" title="prev ${esc(e.prev)}">${e.hash.slice(0, 12)}…</td></tr>`).join('')}</table></div>
-  ${a.total > a.entries.length ? `<button class="btn" data-act="auditmore">Show more</button>` : ''}`;
+const AF = ['q', 'trace', 'category', 'orgId', 'from', 'to', 'notable', 'entityType', 'entityId'];
+const auditParams = () => Object.fromEntries(AF.map((k) => [k, view.audit?.[k] || '']).filter(([, v]) => v));
+const changesHtml = (c, max = 3) => {
+  if (!c) return '';
+  if (c.op === 'create') return '<span class="pill info">created</span>';
+  if (c.op === 'none') return '<span class="tiny muted">no field change</span>';
+  const f = Object.entries(c.fields || {});
+  return `<div class="tiny">${f.slice(0, max).map(([k, v]) => `<div><span class="mono">${esc(k)}</span> ${v.added ? `+${v.added.length}` : `<span class="muted">${esc(short(v.from))}</span> → <b>${esc(short(v.to))}</b>`}</div>`).join('')}${f.length > max ? `<div class="muted">+${f.length - max} more</div>` : ''}</div>`;
 };
-FORMS.auditf = (fd) => { view.auditQ = fd.get('q'); view.auditTrace = fd.get('trace'); render(true); };
-ACT.auditclear = () => { view.auditQ = ''; view.auditTrace = ''; render(true); };
-ACT.trace = ({ t }) => { view.auditTrace = t; render(true); };
-ACT.auditmore = () => { view.auditLimit = (view.auditLimit || 100) + 200; render(true); };
-ACT.verify = async () => { const r = await api.q('auditVerify'); document.getElementById('verify-out').innerHTML = r.ok ? `<div class="note">Chain intact: all ${r.entries} entries re-hashed and linked correctly. Head <span class="hash">${esc(r.head)}</span>.</div>` : `<div class="errors">Chain broken at entry #${r.brokenAt}: ${esc(r.reason)}</div>`; };
-ACT.rebuild = async () => { const r = await api.rebuild(); document.getElementById('verify-out').innerHTML = `<div class="note">Rebuilt the entire platform state by replaying ${r.replayed} logged commands in ${r.ms} ms. Resulting audit head ${r.identical ? '<b>matches</b>' : '<b>DIFFERS from</b>'} the live state, proving the log is a complete recovery source.</div>`; };
+const short = (v) => { if (v == null) return '∅'; if (typeof v === 'number' && v > 1e12 && v < 1e13) return dt(v); const s = String(v); return s.length > 40 ? s.slice(0, 38) + '…' : s; };
+const catPill = (c) => `<span class="pill ${({ Security: 'bad', Access: 'warn', Configuration: 'warn', Evidence: 'info', Finance: 'ok', Customs: 'act' })[c] || ''}">${esc(c)}</span>`;
+VIEWS.audit = async () => {
+  view.audit = view.audit || {};
+  const f = view.audit; const oversight = isType('NPA', 'AUDIT');
+  const a = await api.q('audit', { ...auditParams(), limit: f.limit || 100 });
+  const trail = `<form class="panel stack" data-form="auditf" style="gap:10px"><div class="row">
+      <input name="q" id="f-aq" value="${esc(f.q || '')}" placeholder="Search people, actions, B/L, record id or hash…" style="flex:1 1 260px" aria-label="Search audit">
+      <input name="trace" id="f-at" value="${esc(f.trace || '')}" placeholder="Trace, e.g. TRC-AMLU045W001" aria-label="Trace" style="flex:0 1 220px"></div>
+    <div class="row"><select name="category" id="f-acat" aria-label="Category"><option value="">All categories</option>${a.categories.map((c) => `<option ${f.category === c ? 'selected' : ''}>${esc(c)}</option>`).join('')}</select>
+      ${a.scope === 'full' ? `<select name="orgId" id="f-aorg" aria-label="Organisation"><option value="">All organisations</option>${a.orgs.sort((x, y) => x.name.localeCompare(y.name)).map((o) => `<option value="${esc(o.id)}" ${f.orgId === o.id ? 'selected' : ''}>${esc(o.name)}</option>`).join('')}</select>` : ''}
+      <label class="small row" style="gap:6px">From <input type="date" name="from" id="f-afrom" value="${esc(f.from || '')}"></label><label class="small row" style="gap:6px">To <input type="date" name="to" id="f-ato" value="${esc(f.to || '')}"></label>
+      <label class="small row" style="gap:6px"><input type="checkbox" name="notable" id="f-anot" value="1" ${f.notable ? 'checked' : ''}> Only notable events</label>
+      <button class="btn primary">Apply</button>${Object.keys(auditParams()).length ? '<button type="button" class="btn ghost" data-act="auditclear">Clear</button>' : ''}</div>
+    ${f.entityType ? `<div class="note small">Showing the history of ${esc(f.entityType)} <span class="mono">${esc(f.entityId)}</span>. <a href="#" data-act="auditclear">Show everything</a></div>` : ''}</form>
+  <div class="row small" style="gap:6px">${Object.entries(a.facets.category).sort((x, y) => y[1] - x[1]).map(([c, n]) => `<button class="btn sm ${f.category === c ? 'primary' : ''}" data-act="auditcat" data-c="${esc(c)}">${esc(c)} <span class="num muted">${n}</span></button>`).join('')}</div>
+  <div class="small muted">${a.total.toLocaleString()} matching entries · chain head <span class="hash">${esc(a.head.slice(0, 24))}…</span> · select a row to see its before/after changes and proof</div>
+  <div class="table-wrap"><table class="audit-table"><tr><th class="r">#</th><th>Time</th><th>Actor</th><th>Category</th><th>Action and summary</th><th>Changes</th><th>Record</th><th>Hash</th></tr>${a.entries.map((e) => `<tr class="clickable ${e.notable ? 'notable' : ''}" data-act="auditentry" data-n="${e.n}"><td class="r mono small">${e.n}</td><td class="small" style="white-space:nowrap">${dt(e.at)}</td><td class="small">${esc(e.by.name)}${e.by.orgName ? `<div class="tiny muted">${esc(e.by.orgName)}</div>` : ''}</td><td>${catPill(e.category)}</td><td><div class="mono tiny">${esc(e.action)}</div><div class="small">${esc(e.summary)}</div>${e.trace ? `<a href="#" class="mono tiny" data-act="trace" data-t="${esc(e.trace)}">${esc(e.trace)}</a>` : ''}</td><td style="min-width:180px">${changesHtml(e.changes)}</td><td>${e.entity ? `<a href="#" class="mono tiny" data-act="auditentity" data-type="${esc(e.entity.type)}" data-id="${esc(e.entity.id)}" title="Full history of this record">${esc(e.entity.type)} ${esc(e.entity.id)}</a>` : ''}</td><td class="hash" title="prev ${esc(e.prev)}">${e.hash.slice(0, 10)}…</td></tr>`).join('') || '<tr><td colspan="8" class="empty">No entries match</td></tr>'}</table></div>
+  ${a.total > a.entries.length ? `<button class="btn" data-act="auditmore">Show more (${(a.total - a.entries.length).toLocaleString()} left)</button>` : ''}`;
+  let seals = '';
+  if (oversight) {
+    const s = await api.q('auditSeals');
+    seals = `<div class="grid g2"><div class="panel stack"><h3>Chain verification</h3><p class="small muted" style="margin:0">Re-computes the SHA-256 of all ${s.entries.toLocaleString()} entries and checks every link. Any edit, deletion or re-ordering breaks the chain at that entry.</p><div class="row"><button class="btn primary" data-act="verify">Verify chain now</button>${oversight ? '<button class="btn" data-act="rebuild">Disaster-recovery replay</button>' : ''}</div><div id="verify-out"></div></div>
+      <div class="panel stack"><h3>Daily seals</h3><p class="small muted" style="margin:0">The chain head at the end of each day. Sending each seal outside the platform (to the regulator, a notary or a timestamping service) means even a complete rewrite of the trail would be detected. <b>Recommended for production; not yet automated.</b></p></div></div>
+      <div class="table-wrap"><table><tr><th>Day (UTC)</th><th class="r">Entries</th><th class="r">From #</th><th class="r">To #</th><th>Seal (chain head at end of day)</th></tr>${s.seals.slice(0, 60).map((d) => `<tr><td class="mono small">${esc(d.day)}</td><td class="r num">${d.entries}</td><td class="r num">${d.first}</td><td class="r num">${d.last}</td><td class="hash">${esc(d.head)}</td></tr>`).join('')}</table></div>`;
+  }
+  return `${head('Audit trail', `${a.scope === 'full' ? 'Complete platform record.' : 'Entries made by your organisation and entries on shipments it is party to.'} Every entry records who did what, when, to which record, the before and after values, and the command that caused it. Entries are sealed into a SHA-256 hash chain when the command commits.`, `<button class="btn" data-act="csv">Export CSV</button>${oversight ? '<a class="btn" href="#report-security">Security events</a><a class="btn" href="#report-privileged">Privileged changes</a>' : ''}`)}
+  ${oversight ? tabs('aud', [['trail', 'Trail'], ['integrity', 'Integrity and seals']], 'trail') + pane('aud', 'trail', 'trail', trail) + pane('aud', 'integrity', 'trail', seals) : trail}`;
+};
+FORMS.auditf = (fd) => { const o = fd2o(fd); view.audit = { ...Object.fromEntries(AF.map((k) => [k, o[k] || ''])), entityType: '', entityId: '' }; render(true); };
+ACT.auditclear = () => { view.audit = {}; render(true); };
+ACT.auditcat = ({ c }) => { view.audit = { ...view.audit, category: view.audit.category === c ? '' : c }; render(true); };
+ACT.trace = ({ t }) => { view.audit = { trace: t }; go('audit'); render(true); };
+ACT.auditmore = () => { view.audit.limit = (view.audit.limit || 100) + 300; render(true); };
+ACT.auditentity = ({ type, id }) => { closeModal(); view.audit = { entityType: type, entityId: id }; if (location.hash !== '#audit') go('audit'); else render(true); };
+ACT.auditentry = async ({ n }) => {
+  const e = await api.q('auditEntry', { n }); if (!e) return toast('Entry not visible to your organisation', 'err');
+  const f = Object.entries(e.changes?.fields || {});
+  const body = `<dl class="kv"><dt>Entry</dt><dd>#${e.n} · ${catPill(e.category)} <span class="mono small">${esc(e.action)}</span></dd><dt>When</dt><dd>${esc(new Date(e.at).toISOString())}</dd><dt>Who</dt><dd>${esc(e.by.name)}${e.by.orgName ? `, ${esc(e.by.orgName)}` : ''}${e.by.system ? ' (automatic rule)' : ''}</dd><dt>What</dt><dd>${esc(e.summary)}</dd>
+    <dt>Record</dt><dd>${e.entity ? `<span class="mono">${esc(e.entity.type)} ${esc(e.entity.id)}</span> <a href="#" data-act="auditentity" data-type="${esc(e.entity.type)}" data-id="${esc(e.entity.id)}">full history</a>` : '–'}</dd><dt>Trace</dt><dd class="mono">${esc(e.trace || '–')}</dd><dt>Command</dt><dd class="mono small">${e.command ? `#${e.command.seq} ${esc(e.command.type)}` : esc(e.cmdType || '–')}</dd></dl>
+    <h3 style="margin:14px 0 6px">Changes</h3>${!e.changes ? '<p class="small muted">The record’s changes are on the first entry of this command for the same record, or the entry concerns an event rather than a record.</p>' : e.changes.op === 'create' ? `<p class="small">Record created with:</p><div class="table-wrap"><table>${Object.entries(e.changes.after).map(([k, v]) => `<tr><td class="mono tiny">${esc(k)}</td><td class="small">${esc(short(v))}</td></tr>`).join('')}</table></div>` : f.length ? `<div class="table-wrap"><table><tr><th>Field</th><th>Before</th><th>After</th></tr>${f.map(([k, v]) => `<tr><td class="mono tiny">${esc(k)}</td><td class="small muted">${v.added ? `${v.count.from} item(s)` : esc(short(v.from))}</td><td class="small"><b>${v.added ? `${v.count.to} item(s): +${esc(v.added.map((x) => short(x)).join(', '))}` : esc(short(v.to))}</b></td></tr>`).join('')}</table></div>` : '<p class="small muted">No field changed.</p>'}
+    ${e.data ? `<h3 style="margin:14px 0 6px">Event data</h3><pre class="mono tiny" style="background:var(--surface-2);padding:8px;border-radius:6px;white-space:pre-wrap;max-height:160px;overflow:auto">${esc(JSON.stringify(e.data, null, 1))}</pre>` : ''}
+    <h3 style="margin:14px 0 6px">Proof</h3><dl class="kv"><dt>Stored hash</dt><dd class="hash">${esc(e.hash)}</dd><dt>Re-computed now</dt><dd class="hash">${esc(e.proof.recomputed)} ${e.proof.matches ? '<span class="pill ok">matches</span>' : '<span class="pill bad">DIFFERS</span>'}</dd>
+    <dt>Previous entry</dt><dd class="hash">${esc(e.prev)} ${e.proof.prevMatches ? '<span class="pill ok">linked</span>' : '<span class="pill bad">BROKEN</span>'}</dd><dt>Next entry</dt><dd>${e.proof.nextN ? `#${e.proof.nextN} ${e.proof.nextLinks ? '<span class="pill ok">points back to this hash</span>' : '<span class="pill bad">BROKEN</span>'}` : 'This is the chain head'}</dd></dl>`;
+  openModal({ title: `Audit entry #${e.n}`, sub: 'Sealed record of one action, with its before and after values and its place in the hash chain.', body, cancel: 'Close', wide: true });
+};
+ACT.verify = async () => { const r = await api.q('auditVerify'); document.getElementById('verify-out').innerHTML = r.ok ? `<div class="note">Chain intact: all ${r.entries.toLocaleString()} entries re-hashed and linked correctly. Head <span class="hash">${esc(r.head)}</span>.</div>` : `<div class="errors">Chain broken at entry #${r.brokenAt}: ${esc(r.reason)}</div>`; };
+ACT.rebuild = async () => { const r = await api.rebuild(); document.getElementById('verify-out').innerHTML = `<div class="note">Rebuilt the entire platform state by replaying ${r.replayed.toLocaleString()} logged commands in ${r.ms} ms. Resulting audit head ${r.identical ? '<b>matches</b>' : '<b>DIFFERS from</b>'} the live state, proving the log is a complete recovery source.</div>`; };
+function saveFile(name, text, type = 'text/csv') {
+  try { const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([text], { type })); a.download = name; document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 5000); } catch {}
+}
 ACT.csv = async () => {
-  if (api.mode === 'server') { const blob = new Blob([await api.auditCsv()], { type: 'text/csv' }); const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = 'pcs-audit.csv'; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 5000); return; }
-  const csv = await api.auditCsv(); openModal({ title: 'Audit export (CSV)', sub: 'Copy the text below into a .csv file. Direct downloads are disabled in this preview.', body: `<textarea id="f-csvout" style="min-height:260px" readonly>${esc(csv)}</textarea><button type="button" class="btn" data-act="copycsv">Copy to clipboard</button>`, cancel: 'Close' });
+  const csv = await api.auditCsv(auditParams());
+  saveFile('pcs-audit.csv', csv);
+  if (api.mode === 'server') return toast('Audit extract downloaded and its export logged in the trail');
+  openModal({ title: 'Audit extract (CSV)', sub: 'The download has started. If your browser blocked it (as in some previews), copy the text below into a .csv file. The export itself is now logged in the trail.', body: `<textarea id="f-csvout" style="min-height:260px" readonly>${esc(csv)}</textarea><button type="button" class="btn" data-act="copycsv">Copy to clipboard</button>`, cancel: 'Close' });
 };
 ACT.copycsv = async () => { const ta = document.getElementById('f-csvout'); try { await navigator.clipboard.writeText(ta.value); toast('Copied'); } catch { ta.select(); toast('Selected. Press Ctrl+C / ⌘C to copy.'); } };
 
-// ---------------- reports
+// ---------------- reports: KPI dashboard, report library, one report
 VIEWS.reports = async () => {
-  const k = await api.q('kpis');
+  const [k, lib] = await Promise.all([api.q('kpis'), api.q('reports')]);
+  const groups = {}; for (const r of lib.catalog) (groups[r.group] = groups[r.group] || []).push(r);
+  const library = `<div class="grid g2">${Object.entries(groups).map(([g, rs]) => `<div class="panel"><h3>${esc(g)}</h3>${rs.map((r) => `<a class="report-link" href="#report-${esc(r.id)}"><b>${esc(r.title)}</b><span class="small muted">${esc(r.purpose)}</span><span class="tiny mono">${r.refs.map(esc).join(' · ')}</span></a>`).join('')}</div>`).join('')}</div>
+    <p class="small muted">Every report is computed live from the shipment records and audit trail, scoped to what your organisation may see, and stamped with a SHA-256 digest of its content and the audit-chain head. Exports (CSV or print to PDF) are logged in the audit trail with that digest. References: SYN = synopsis objectives and capabilities, FLW = the twelve process steps.</p>`;
+  return `${head('Reports & KPIs', `${esc(k.scope)}. Live dashboard and a library of ${lib.catalog.length} operational, financial, compliance and audit reports.`)}
+  ${tabs('rep', [['lib', `Report library (${lib.catalog.length})`], ['dash', 'KPI dashboard']], 'lib')}
+  ${pane('rep', 'lib', 'lib', library)}${pane('rep', 'dash', 'lib', dashboardHtml(k))}`;
+};
+function dashboardHtml(k) {
   const maxStage = Math.max(1, ...k.stageDur.map((s) => s.hours || 0));
   const rev = Object.entries(k.revenue); const maxRev = Math.max(1, ...rev.map(([, v]) => v));
   const laneTot = k.lanes.GREEN + k.lanes.YELLOW + k.lanes.RED || 1;
   const W = 980, Hh = 170, pad = 26, bw = (W - pad * 2) / k.days.length; const maxD = Math.max(2, ...k.days.map((d) => Math.max(d.gateOut, d.discharged)));
   const ticks = [0, Math.ceil(maxD / 2), maxD];
-  return `${head('Reports & KPIs', `${esc(k.scope)}. Computed live from the shipment records and audit trail.`)}
-  <div class="grid g4">${tile(k.totals.shipments, 'Bills of lading')}${tile(k.totals.teu, 'TEU handled')}${tile(hrs(k.avg.clearanceHours), 'Avg Customs clearance')}${tile(hrs(k.avg.dwellHours), 'Avg port dwell (closed)')}${tile(hrs(k.avg.endToEndHours), 'Avg manifest to delivery')}${tile(hrs(k.avg.releaseToGateHours), 'Avg release order to gate-out')}${tile(k.reusePct, 'Declaration fields reused', '%')}${tile(k.preArrivalPct, 'Declared before arrival', '%')}</div>
+  return `<div class="grid g4">${tile(k.totals.shipments, 'Bills of lading')}${tile(k.totals.teu, 'TEU handled')}${tile(hrs(k.avg.clearanceHours), 'Avg Customs clearance')}${tile(hrs(k.avg.dwellHours), 'Avg port dwell (closed)')}${tile(hrs(k.avg.endToEndHours), 'Avg manifest to delivery')}${tile(hrs(k.avg.releaseToGateHours), 'Avg release order to gate-out')}${tile(k.reusePct, 'Declaration fields reused', '%')}${tile(k.preArrivalPct, 'Declared before arrival', '%')}</div>
   <div class="grid g2"><div class="panel"><h3>Where time goes</h3><p class="small muted" style="margin:0 0 10px">Average hours between milestones. The longest bar is the bottleneck to attack.</p><div class="bars">${k.stageDur.map((s) => `<div class="bar"><span class="small">${esc(s.label)}</span><div class="track"><div class="fill" style="width:${((s.hours || 0) / maxStage) * 100}%;${s.hours === maxStage ? 'background:var(--signal)' : ''}"></div></div><span class="val">${hrs(s.hours)}</span></div>`).join('')}</div></div>
     <div class="panel"><h3>Customs risk lanes</h3><div style="display:flex;height:22px;border-radius:4px;overflow:hidden;margin:6px 0 10px">${['GREEN', 'YELLOW', 'RED'].map((l) => `<div style="width:${(k.lanes[l] / laneTot) * 100}%;background:var(--${l === 'GREEN' ? 'ok' : l === 'YELLOW' ? 'warn' : 'bad'})" title="${l} ${k.lanes[l]}"></div>`).join('')}</div><div class="row small">${['GREEN', 'YELLOW', 'RED'].map((l) => `${lane(l)} <span class="num">${k.lanes[l]} (${Math.round((k.lanes[l] / laneTot) * 100)}%)</span>`).join(' ')}</div><p class="small muted">Higher green share means faster, intelligence-led clearance with exams focused on genuine risk.</p></div></div>
   <div class="panel"><h3>Daily container moves, last 14 days</h3><div style="overflow-x:auto"><svg viewBox="0 0 ${W} ${Hh + 30}" style="width:100%;min-width:480px;height:auto" role="img" aria-label="Discharges and gate-outs per day">
@@ -499,7 +553,56 @@ VIEWS.reports = async () => {
     <div class="panel"><h3>Service level agreements</h3><div class="table-wrap" style="border:0"><table><tr><th>Service</th><th class="r">SLA</th><th class="r">Decided</th><th class="r">Avg</th><th class="r">Met</th><th class="r">Open</th></tr>${k.sla.map((s) => `<tr><td class="small">${esc(s.label)}</td><td class="r small">${s.slaHours}h <span class="guess">GUESS</span></td><td class="r">${s.decided}</td><td class="r">${hrs(s.avgHours)}</td><td class="r">${s.metPct == null ? '–' : `<span class="pill ${s.metPct >= 90 ? 'ok' : s.metPct >= 60 ? 'warn' : 'bad'}">${s.metPct}%</span>`}</td><td class="r">${s.pending}</td></tr>`).join('')}</table></div></div></div>
   <div class="grid g2"><div class="panel"><h3>Shipments by stage</h3><div class="bars">${Object.entries(k.stageCounts).map(([s, n]) => `<div class="bar"><span class="small">${esc(STAGES[s]?.[0] || s)}</span><div class="track"><div class="fill" style="width:${(n / k.totals.shipments) * 100}%"></div></div><span class="val">${n}</span></div>`).join('')}</div></div>
     <div class="panel"><h3>Paperless exchange</h3><p class="small muted" style="margin-top:0">Documents exchanged electronically on the platform instead of on paper.</p><dl class="kv">${Object.entries({ Manifests: k.docs.manifests, 'Customs declarations': k.docs.declarations, 'Agency permits': k.docs.permits, 'Delivery orders': k.docs.deliveryOrders, Invoices: k.docs.invoices, 'Gate passes': k.docs.gatePasses }).map(([l, v]) => `<dt>${l}</dt><dd class="num">${v}</dd>`).join('')}</dl></div></div>`;
+}
+
+const cellHtml = (type, v, r) => {
+  if (v == null || v === '') return '<span class="muted">–</span>';
+  switch (type) {
+    case 'mono': return `<span class="mono small">${esc(v)}</span>`;
+    case 'date': return `<span class="small" style="white-space:nowrap">${dt(v)}</span>`;
+    case 'hours': return `<span class="num">${hrs(v)}</span>`;
+    case 'money': return `<span class="num">${money(v)}</span>`;
+    case 'num': return `<span class="num">${typeof v === 'number' ? v.toLocaleString('en-US') : esc(v)}</span>`;
+    case 'stage': return stagePill(v);
+    case 'lane': return lane(v);
+    case 'status': return statusPill(v);
+    case 'sla': return `<span class="pill ${v === 'Met' ? 'ok' : v === 'Open' ? 'info' : 'bad'}">${esc(v)}</span>`;
+    case 'sev': return `<span class="pill ${v === 'High' ? 'bad' : v === 'Medium' ? 'warn' : 'info'}">${esc(v)}</span>`;
+    case 'flag': return `<span class="pill warn">${esc(v)}</span>`;
+    case 'result': return `<span class="pill ${v === 'PASS' ? 'ok' : v === 'WARN' ? 'warn' : v === 'FAIL' ? 'bad' : ''}">${esc(v)}</span>`;
+    case 'trace': return `<span class="pill ${/^Demonstrated/.test(v) ? 'ok' : 'warn'}">${esc(v)}</span>`;
+    default: return `<span class="small">${esc(v)}</span>`;
+  }
 };
+const NUMERIC = new Set(['hours', 'money', 'num']);
+function tableHtml(columns, rows, limit) {
+  const shown = limit ? rows.slice(0, limit) : rows;
+  return `<div class="table-wrap"><table class="report-table"><tr>${columns.map(([, l, t]) => `<th class="${NUMERIC.has(t) ? 'r' : ''}">${esc(l)}</th>`).join('')}</tr>${shown.map((r) => `<tr ${r._ref ? `data-href="${refHref(r._ref)}" class="clickable"` : ''}>${columns.map(([k, , t]) => `<td class="${NUMERIC.has(t) ? 'r' : ''}">${cellHtml(t, r[k], r)}</td>`).join('')}</tr>`).join('') || `<tr><td colspan="${columns.length}" class="empty">No records for this period</td></tr>`}</table></div>`;
+}
+VIEWS.report = async (id) => {
+  view.rep = view.rep || {}; const f = view.rep[id] || (view.rep[id] = {});
+  const r = await api.q('report', { id, from: f.from || '', to: f.to || '', deep: f.deep ? '1' : '' });
+  const limit = f.all ? 0 : 300;
+  return `<div class="report-page">${head(esc(r.title), `${esc(r.purpose)}`, `<button class="btn" data-act="repcsv" data-id="${esc(id)}">Export CSV</button><button class="btn" data-act="repprint" data-id="${esc(id)}">Print / save as PDF</button>${id === 'controls' ? '<button class="btn primary" data-act="repdeep" data-id="controls">Run full replay test</button>' : ''}<a class="btn ghost" href="#reports">All reports</a>`)}
+  <form class="panel row no-print" data-form="repf" data-id="${esc(id)}"><span class="small muted">Synopsis refs <span class="mono">${r.refs.map(esc).join(' · ')}</span></span><span class="spacer"></span><label class="small row" style="gap:6px">From <input type="date" name="from" id="f-rfrom" value="${esc(f.from || '')}"></label><label class="small row" style="gap:6px">To <input type="date" name="to" id="f-rto" value="${esc(f.to || '')}"></label><button class="btn primary sm">Apply</button>${f.from || f.to ? `<button type="button" class="btn ghost sm" data-act="repclear" data-id="${esc(id)}">All dates</button>` : ''}</form>
+  <div class="g-auto">${r.summary.map(([l, v]) => tile(typeof v === 'number' ? v.toLocaleString('en-US') : esc(v), esc(l))).join('')}</div>
+  ${r.notes?.length ? `<div class="note small">${r.notes.map(esc).join('<br>')}</div>` : ''}
+  ${r.breakdown && r.breakdown.rows.length > 1 ? `<div class="panel"><h3>${esc(r.breakdown.title)}</h3>${tableHtml(r.breakdown.columns, r.breakdown.rows)}</div>` : ''}
+  <h2>${r.rows.length.toLocaleString()} record${r.rows.length === 1 ? '' : 's'}${limit && r.rows.length > limit ? ` <span class="small muted">(showing ${limit}; the export has all)</span>` : ''}</h2>
+  ${tableHtml(r.columns, r.rows, limit)}${limit && r.rows.length > limit ? `<button class="btn no-print" data-act="repall" data-id="${esc(id)}">Show all ${r.rows.length.toLocaleString()}</button>` : ''}
+  <div class="panel provenance small"><b>Provenance</b><dl class="kv"><dt>Scope</dt><dd>${esc(r.scope)}</dd><dt>Period</dt><dd>${r.from || r.to ? `${esc(r.from || '…')} to ${esc(r.to || '…')}` : 'All records'}</dd><dt>Generated</dt><dd>${esc(new Date(r.generatedAt).toISOString())} by ${esc(r.generatedBy)}</dd><dt>Content digest</dt><dd class="hash">${esc(r.digest)}</dd><dt>Audit head</dt><dd class="hash">${esc(r.auditHead)} (${r.auditEntries.toLocaleString()} entries)</dd></dl><p class="tiny muted" style="margin:6px 0 0">Re-generating this report for the same period over unchanged records gives the same digest. Exports are logged in the audit trail with it.</p></div></div>`;
+};
+FORMS.repf = (fd, form) => { const id = form.dataset.id; view.rep[id] = { ...view.rep[id], from: fd.get('from') || '', to: fd.get('to') || '' }; render(true); };
+ACT.repclear = ({ id }) => { view.rep[id] = {}; render(true); };
+ACT.repall = ({ id }) => { view.rep[id].all = true; render(true); };
+ACT.repdeep = ({ id }) => { view.rep[id].deep = true; render(true); };
+ACT.repcsv = async ({ id }) => {
+  const f = view.rep[id] || {}; const r = await api.exportReport({ id, from: f.from || '', to: f.to || '' }, 'csv');
+  saveFile(r.filename, r.csv);
+  if (api.mode === 'server') return toast(`Downloaded. Export logged with digest ${r.digest.slice(0, 12)}…`);
+  openModal({ title: 'Report export (CSV)', sub: `The download has started and the export is logged with digest ${esc(r.digest.slice(0, 16))}…. If your browser blocked the download (as in some previews), copy the text below into a .csv file.`, body: `<textarea id="f-csvout" style="min-height:260px" readonly>${esc(r.csv)}</textarea><button type="button" class="btn" data-act="copycsv">Copy to clipboard</button>`, cancel: 'Close' });
+};
+ACT.repprint = async ({ id }) => { const f = view.rep[id] || {}; try { await api.exportReport({ id, from: f.from || '', to: f.to || '' }, 'pdf'); } catch (e) { toast(e.message, 'err'); } window.print(); };
 
 // ---------------- directory, integration, access, config
 VIEWS.directory = async () => {
@@ -549,13 +652,13 @@ VIEWS.config = async () => {
   return `${head('Configuration', 'Business rules the platform applies. Every change is audit-logged.')}
   <div class="panel"><h3>Customs valuation exchange rate</h3><p class="small" style="margin:0">${fx ? `<b>NGN ${esc(fx.rate)} per USD</b> from ${esc(fx.effectiveFrom)}. Source: ${esc(fx.source)}. Set by ${esc(fx.setByName)}.` : `<b>NGN ${esc(settings.fxNgnPerUsd)} per USD</b> <span class="guess">placeholder</span> Customs has not posted an official rate yet.`} The Customs Service owns this rate (it applies the CBN rate of the day); its administrator posts it from Customs settings.</p></div>
   <form class="panel stack" data-form="settings"><h2>Tariffs and rules <span class="guess">Replace with the authorities’ published tariffs</span></h2><div class="form-grid" style="grid-template-columns:repeat(3,minmax(0,1fr))">${Object.entries(labels).map(([k, l]) => field(k, l, { type: 'number', value: settings[k], attrs: 'step="any" min="0"' })).join('')}</div>
-    <label class="row small"><input type="checkbox" name="autoReleaseOrder" id="f-autoReleaseOrder" ${settings.autoReleaseOrder ? 'checked' : ''}> Issue the Port Authority release order automatically when all seven conditions pass</label><div class="row"><button class="btn primary">Save rules</button></div></form>
+    <label class="row small"><input type="checkbox" name="autoReleaseOrder" id="f-autoReleaseOrder" ${settings.autoReleaseOrder ? 'checked' : ''}> Issue the Port Authority release order automatically when all seven conditions pass</label>${field('reason', 'Reason for the change (kept in the audit trail)', { required: true, full: true, placeholder: 'e.g. Board resolution or tariff circular reference' })}<div class="row"><button class="btn primary">Save rules</button></div></form>
   <div class="panel stack"><h2>Showcase controls</h2><p class="small muted" style="margin:0">Advance the platform clock to demonstrate storage charges, SLA breaches and gate-pass expiry. Reset restores the seeded scenario.</p>
     <div class="row"><button class="btn" data-act="clock" data-h="6">+6 hours</button><button class="btn" data-act="clock" data-h="24">+1 day</button><button class="btn" data-act="clock" data-h="72">+3 days</button><span class="spacer"></span><button class="btn danger" data-act="reset">Reset showcase data</button></div></div>`;
 };
-FORMS.settings = async (fd) => { const o = fd2o(fd); const changes = {}; for (const k of Object.keys(DEFAULT_SETTINGS)) if (k in o && k !== 'highRiskOrigins') changes[k] = Number(o[k]); changes.autoReleaseOrder = !!o.autoReleaseOrder; await cmd('settings.update', { changes }, 'Rules saved'); };
+FORMS.settings = async (fd) => { const o = fd2o(fd); const changes = {}; for (const k of Object.keys(DEFAULT_SETTINGS)) if (k in o && k !== 'highRiskOrigins') changes[k] = Number(o[k]); changes.autoReleaseOrder = !!o.autoReleaseOrder; await cmd('settings.update', { changes, reason: o.reason }, 'Rules saved'); };
 ACT.clock = ({ h }) => cmd('clock.advance', { hours: Number(h) }, `Clock advanced ${h} hours`);
-ACT.reset = () => openModal({ title: 'Reset showcase data?', body: '<p>This discards every change made since the seeded scenario was loaded and restores the original 17 shipments.</p>', submit: 'Reset', submitClass: 'danger', onSubmit: async () => { await api.reset(); toast('Showcase reset'); S = await api.q('session').catch(() => null); if (!S) { api.logout(); } go('home'); } });
+ACT.reset = () => openModal({ title: 'Reset showcase data?', body: '<p>This discards every change made since the seeded scenario was loaded and restores the seeded eight-week scenario.</p>', submit: 'Reset', submitClass: 'danger', onSubmit: async () => { await api.reset(); toast('Showcase reset'); S = await api.q('session').catch(() => null); if (!S) { api.logout(); } go('home'); } });
 
 VIEWS.fxrate = async () => {
   const { settings, fx } = await api.q('settings');
