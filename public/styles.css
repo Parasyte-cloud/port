@@ -255,4 +255,5 @@ tr.notable td:first-child { box-shadow: inset 3px 0 0 var(--bad); }
   .table-wrap { overflow: visible !important; border: 0 !important; } table { font-size: 8pt; } .report-table td, .report-table th { white-space: normal; }
   .panel, .tile { break-inside: avoid; box-shadow: none !important; } tr { break-inside: avoid; }
 }
-.g-auto { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); }
+.g-auto { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); }
+.g-auto .tile .v { font-size: 1.4rem; overflow-wrap: anywhere; }
