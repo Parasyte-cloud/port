@@ -15,7 +15,7 @@ export const STAGES = {
   IN_TRANSIT: ['In transit', 'ok'], DELIVERED: ['Delivered', 'ok'], CLOSED: ['Closed', ''],
 };
 export const stagePill = (s) => { const [l, t] = STAGES[s] || [titleCase(s), '']; return `<span class="pill ${t}">${esc(l)}</span>`; };
-export const statusPill = (s) => { const tone = /APPROVED|PAID|RECONCILED|RELEASED|ACTIVE|SUCCESS|USED|ISSUED|ARRIVED|SENT/.test(s) ? 'ok' : /REJECT|SUSPEND|EXPIRED|DECLINED|QUERIED/.test(s) ? 'bad' : /PENDING|UNPAID|AWAITING|REQUESTED|PLANNED|ASSESSED|QUEUED/.test(s) ? 'act' : 'info'; return `<span class="pill ${tone}">${esc(titleCase(s))}</span>`; };
+export const statusPill = (s) => { const tone = /APPROVED|\bPAID|RECONCILED|RELEASED|ACTIVE|SUCCESS|USED|ISSUED|ARRIVED|SENT/.test(s) ? 'ok' : /REJECT|SUSPEND|EXPIRED|DECLINED|QUERIED/.test(s) ? 'bad' : /PENDING|UNPAID|AWAITING|REQUESTED|PLANNED|ASSESSED|QUEUED/.test(s) ? 'act' : 'info'; return `<span class="pill ${tone}">${esc(titleCase(s))}</span>`; };
 export const lane = (l) => (l ? `<span class="lane ${esc(l)}">${esc(l)}</span>` : '<span class="muted">–</span>');
 
 export const STEPS = [

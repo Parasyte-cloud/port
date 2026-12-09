@@ -22,6 +22,9 @@
     "MFA_ORG_TYPES": "NPA,CUSTOMS,BANK",
     // showcase = seeded scenario; empty = blank platform, first Port Authority admin created via /api/setup.
     "SEED": "showcase",
+    // approval = anyone may apply online after proving an e-mail or phone with a one-time code; the Port Authority
+    // approves each organisation before it can sign in. off = invitation only (no public sign-up).
+    "SIGNUP": "approval",
     // Public URL used in invitation and reset links (defaults to the request origin).
     "APP_URL": ""
   }

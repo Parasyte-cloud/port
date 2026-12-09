@@ -2,7 +2,9 @@
 import { esc, money, usd, dt, dshort, hrs, ago, titleCase, stagePill, statusPill, lane, STAGES, STEPS, MY_STEPS, blSteps, flowHtml, toast, errList, openModal, closeModal, modalOpen, field, prefilled, toLocalInput } from './ui.js';
 import { LOGO_SRC } from './logo-data.js';
 import { DEMO_ORGS, DEMO_PASSWORD } from '../core/seed.js';
-import { validContainerNo, makeContainerNo, ORG_TYPES, PORTS, CPC, TARIFF, PERMISSIONS, DEFAULT_SETTINGS } from '../core/reference.js';
+import { validContainerNo, makeContainerNo, ORG_TYPES, PORTS, CPC, TARIFF, PERMISSIONS, DEFAULT_SETTINGS, AGENCY_PORTALS, DOC_TYPES } from '../core/reference.js';
+import { installSite, renderLanding, renderSignIn, renderSignUp, authFrame, lockup, BRAND_TITLE } from './site.js';
+import { openScanner } from './scanner.js';
 
 let api, S = null; // S = session
 let CFG = { demoMode: true, inviteOnly: false }; // server sign-in policy (see /api/config)
@@ -13,17 +15,18 @@ const BRAND = 'APAPA Technologies Ltd';
 const LOGO = `<img class="brand-mark" src="${LOGO_SRC}" alt="APAPA Technologies logo" width="36" height="36">`;
 
 const NAV = [
-  ['Operate', [['home', 'Work queue', '*'], ['shipments', 'Shipments', '*'], ['voyages', 'Vessel calls', 'NPA CUSTOMS SHIPPING TERMINAL AUDIT'], ['berths', 'Berth plan', 'NPA SHIPPING TERMINAL AUDIT'], ['customs', 'Declarations', 'CUSTOMS NPA AUDIT FORWARDER IMPORTER'], ['requests', 'Service requests', 'NPA CUSTOMS SHIPPING TERMINAL FORWARDER IMPORTER OGA TRANSPORTER AUDIT'], ['yard', 'Yard', 'TERMINAL NPA CUSTOMS AUDIT'], ['gate', 'Gate', 'TERMINAL NPA AUDIT'], ['payments', 'Payments', '*']]],
-  ['Oversee', [['inbox', 'Notifications', '*'], ['audit', 'Audit trail', '*'], ['reports', 'Reports & KPIs', '*'], ['directory', 'Common data', '*']]],
-  ['Administer', [['integration', 'Integrations', '*'], ['access', 'Organisation & access', '*'], ['account', 'My account & security', '*'], ['config', 'Configuration', 'NPA'], ['fxrate', 'Exchange rate', 'CUSTOMS']]],
+  ['Operate', [['home', 'Work queue', '*'], ['control', 'Admin dashboard', 'NPA CUSTOMS AUDIT'], ['missing', 'Missing documents', 'FORWARDER IMPORTER'], ['shipments', 'Shipments', '*'], ['voyages', 'Vessel calls', 'NPA CUSTOMS SHIPPING TERMINAL AUDIT'], ['berths', 'Berth plan', 'NPA SHIPPING TERMINAL AUDIT'], ['customs', 'Declarations', 'CUSTOMS NPA AUDIT FORWARDER IMPORTER'], ['requests', 'Service requests', 'NPA CUSTOMS SHIPPING TERMINAL FORWARDER IMPORTER OGA TRANSPORTER AUDIT'], ['yard', 'Yard', 'TERMINAL NPA CUSTOMS AUDIT'], ['gate', 'Gate', 'TERMINAL NPA AUDIT'], ['payments', 'Payments', '*:admin']]],
+  ['Oversee', [['inbox', 'Notifications', '*'], ['audit', 'Audit trail', '*'], ['reports', 'Reports & KPIs', '*'], ['agents', 'Clearing agents', 'NPA CUSTOMS IMPORTER SHIPPING AUDIT'], ['directory', 'Common data', '*']]],
+  ['Administer', [['profile', 'Company profile', '*'], ['integration', 'Integrations', '*'], ['access', 'Organisation & access', '*'], ['account', 'My account & security', '*'], ['config', 'Configuration', 'NPA'], ['fxrate', 'Exchange rate', 'CUSTOMS']]],
 ];
 
 // ------------------------------------------------------------------ boot
 export async function start(adapter) {
   api = adapter;
+  installSite({ api, cfg: () => CFG, session: () => S, logo: LOGO, afterSignIn, render, personas: demoPersonas, setTrack: (r) => { view.trackRef = r; } }, ACT, FORMS);
   document.addEventListener('click', onClick);
   document.addEventListener('submit', onSubmit);
-  window.addEventListener('hashchange', () => render());
+  window.addEventListener('hashchange', () => { closeModal(); render(); });
   api.subscribe(onLive);
   window.addEventListener('pcs:modalclosed', () => { if (pendingRefresh) { pendingRefresh = false; scheduleRefresh(); } });
   try { CFG = await api.config(); } catch {}
@@ -53,17 +56,24 @@ function handoverToast(n, by) {
 let refreshT = null, pendingRefresh = false;
 function scheduleRefresh() { if (modalOpen()) { pendingRefresh = true; return; } clearTimeout(refreshT); refreshT = setTimeout(async () => { if (!S) return; try { S = await api.q('session'); } catch {} render(true); }, 150); }
 
-const route = () => { const h = decodeURIComponent(location.hash.slice(1)); const k = h.match(/^(invite|reset)\/(.+)$/); if (k) return { v: k[1], arg: k[2] }; const m = h.match(/^(bl|voyage|report)-(.+)$/); return m ? { v: m[1], arg: m[2] } : { v: h || 'home' }; };
+const route = () => { const h = decodeURIComponent(location.hash.slice(1)); const k = h.match(/^(invite|reset)\/(.+)$/); if (k) return { v: k[1], arg: k[2] }; const m = h.match(/^(bl|voyage|report|profile)-(.+)$/); return m ? { v: m[1], arg: m[2] } : { v: h || 'home' }; };
 const go = (h) => { if (location.hash === '#' + h) render(); else location.hash = h; };
 
 async function render(soft) {
   const r = route();
+  if (r.v === 'welcome') return renderLanding(app());
   if (r.v === 'track' && !S) return renderPublic('track');
-  if (r.v === 'register' && !S && !CFG.inviteOnly) return renderPublic('register');
   if (r.v === 'invite' || r.v === 'reset') return renderLinkPage(r.v, r.arg);
   if (r.v === 'forgot' && !S) return renderForgot();
   if (AUTH) return renderStepUp();
-  if (!S) return renderLogin();
+  if (!S) {
+    // Visitors land on the website first; the console opens only after signing in.
+    if (r.v === 'signup' || r.v === 'register') return renderSignUp(app());
+    if (r.v === 'signin') return renderSignIn(app());
+    if (r.v === 'home' && !location.hash.slice(1)) return renderLanding(app());
+    view.afterSignIn = location.hash; return renderSignIn(app());
+  }
+  if (['signin', 'signup', 'register'].includes(r.v)) { location.hash = 'home'; return; }
   const y = window.scrollY;
   if (!document.querySelector('.shell')) app().innerHTML = shellHtml();
   updateShell(r.v);
@@ -79,14 +89,14 @@ async function render(soft) {
 
 const can = (cmd) => S.permissions.includes(cmd);
 const isType = (...t) => t.includes(S.org.type);
-const navAllowed = (roles) => roles === '*' || roles.split(' ').includes(S.org.type);
+const navAllowed = (roles) => roles === '*' || (roles === '*:admin' && S.user.admin) || roles.split(' ').includes(S.org.type);
 
 function shellHtml() {
-  return `<div class="shell"><aside class="rail" id="rail"><div class="brand">${LOGO}<div><b>${BRAND}</b><span>Port Community System</span></div></div><nav class="nav" id="nav" aria-label="Modules"></nav>
+  return `<div class="shell"><aside class="rail" id="rail"><div class="brand">${lockup(LOGO, '#welcome', 'on-dark')}</div><nav class="nav" id="nav" aria-label="Modules"></nav>
     <div class="rail-foot">${api.mode === 'local' ? 'Showcase mode: runs in this browser with seeded data. Changes stay on this device.' : `<span class="live-dot" id="live-dot" title="Connecting…"></span> Shared PCS server: everyone sees the same records live.`}<br>Track cargo: <a href="#track" style="color:#8ec6ea">public tracker</a></div></aside>
     <div class="main"><div class="demo-banner">Showcase build with simulated data, payments and integrations. Values tagged <span class="guess">GUESS</span> are placeholders to confirm with the authorities.</div>
     <header class="topbar"><button class="btn sm menu-btn" data-act="menu" aria-label="Open menu">☰</button>
-      <form class="search" data-form="search" role="search"><input id="gsearch" name="q" placeholder="Search B/L, container, declaration or consignee" aria-label="Search"></form>
+      <form class="search" data-form="search" role="search"><input id="gsearch" name="q" placeholder="Search B/L, container, consignee or a date (e.g. 7 Dec)" aria-label="Search"></form>
       <span class="clock" id="clock" title="Platform clock (demo time can be advanced in Configuration)"></span>
       <div class="who"><div class="org"><b id="who-name"></b><span id="who-org"></span></div>${CFG.demoMode ? '<button class="btn sm" data-act="switch">Switch role</button>' : ''}<button class="btn sm ghost" data-act="logout">Sign out</button></div></header>
     <main class="content" id="main"></main></div></div>`;
@@ -100,48 +110,26 @@ async function updateShell(active) {
   document.getElementById('nav').innerHTML = NAV.map(([g, items]) => {
     const vis = items.filter(([, , roles]) => navAllowed(roles)).filter(([k]) => !['config', 'fxrate'].includes(k) || S.user.admin);
     if (!vis.length) return '';
-    return `<div class="nav-group">${g}</div>` + vis.map(([k, l]) => `<a href="#${k}" class="${active === k || (active === 'bl' && k === 'shipments') || (active === 'voyage' && k === 'voyages') || (active === 'report' && k === 'reports') ? 'active' : ''}">${l}${k === 'home' && wq ? `<span class="count">${wq}</span>` : k === 'inbox' && S.unread ? `<span class="count">${S.unread}</span>` : ''}</a>`).join('');
+    return `<div class="nav-group">${g}</div>` + vis.map(([k, l]) => `<a href="#${k}" class="${active === k || (active === 'bl' && k === 'shipments') || (active === 'voyage' && k === 'voyages') || (active === 'report' && k === 'reports') || (active === 'profile' && k === 'profile') ? 'active' : ''}">${l}${k === 'home' && wq ? `<span class="count">${wq}</span>` : k === 'inbox' && S.unread ? `<span class="count">${S.unread}</span>` : ''}</a>`).join('');
   }).join('');
   document.getElementById('rail').classList.remove('open');
 }
 
 // ------------------------------------------------------------------ login & public pages
-function renderLogin() {
+// Seeded demo personas offered on the sign-in page while demo mode is on.
+function demoPersonas() {
   const groups = {};
   for (const o of DEMO_ORGS) (groups[o.type] = groups[o.type] || []).push(o);
   const order = ['NPA', 'CUSTOMS', 'SHIPPING', 'TERMINAL', 'FORWARDER', 'IMPORTER', 'OGA', 'BANK', 'TRANSPORTER', 'AUDIT'];
-  const personas = order.flatMap((t) => (groups[t] || []).slice(0, t === 'OGA' ? 2 : 1).flatMap((o) => [[o.admin, o], ...(o.extra || []).map((x) => [x, o])]));
-  const demo = CFG.demoMode;
-  app().innerHTML = `<div class="login">
-    <section class="login-hero"><div class="brand" style="padding:0">${LOGO}<div><b>${BRAND}</b><span>Port Community System</span></div></div>
-      <h1>One platform for every port transaction, from manifest to gate-out.</h1>
-      <p>Shipping lines, terminals, Customs, agencies, forwarders, banks and hauliers work on the same shipment record. Data is captured once, approvals run in parallel, payments are consolidated, and every action lands in a tamper-evident audit trail.</p>
-      ${flowHtml(STEPS.map(([n, label, who]) => ({ n, label, who })))}
-      <p class="small">${demo ? 'Showcase build: seeded with about eight weeks of activity at Apapa, Tin Can and Onne: 17 vessel calls, about 80 bills of lading, 37 organisations and 85 users. Payments, e-mail, SMS and partner systems are simulated.' : 'Access is by invitation. Your organisation administrator, or the Port Authority for new organisations, sends you a sign-in link.'}</p></section>
-    <section class="login-side">
-      ${demo ? `<div><div class="eyebrow">Sign in as a demo participant</div><h2 style="margin-top:4px">Pick a role to see its work queue</h2><p class="muted small" style="margin:4px 0 0">Every role sees only its own shipments, actions and data. ${api.mode === 'server' ? 'Demo personas are shared by everyone testing this server, so you can hand work to a colleague on another device. ' : ''}Password for all demo users: <span class="mono">${esc(CFG.demoPassword || DEMO_PASSWORD)}</span></p></div>
-      <div class="personas">${personas.map(([[name, email, title], o]) => `<button class="persona" data-act="persona" data-email="${esc(email)}"><b>${esc(ORG_TYPES[o.type].short)}${o.category ? ' · ' + esc(titleCase(o.category)) : ''}: ${esc(name)}</b><span>${esc(title)}, ${esc(o.name)}</span></button>`).join('')}</div>` : `<div><div class="eyebrow">${BRAND}</div><h2 style="margin-top:4px">Sign in</h2></div>`}
-      <form class="panel stack" data-form="login"><h3>${demo ? 'Or sign in with email' : 'Sign in with your work email'}</h3><div class="form-grid">${field('email', 'Email', { type: 'email', required: true, attrs: 'autocomplete="username"' })}${field('password', 'Password', { type: 'password', required: true, attrs: 'autocomplete="current-password"' })}</div><div class="row"><button class="btn primary" type="submit">Sign in</button>${api.mode === 'server' ? '<a class="btn ghost" href="#forgot">Forgot password?</a>' : ''}${CFG.inviteOnly ? '' : '<a class="btn ghost" href="#register">Register an organisation</a>'}<a class="btn ghost" href="#track">Track cargo</a></div>${CFG.inviteOnly ? '<p class="tiny muted" style="margin:0">New organisation? Accounts are by invitation: the Port Authority onboards organisations, and each organisation’s administrator invites its own staff.</p>' : ''}</form>
-    </section></div>`;
+  return order.flatMap((t) => (groups[t] || []).slice(0, t === 'OGA' ? 2 : 1).flatMap((o) => [[o.admin, o], ...(o.extra || []).map((x) => [x, o])]))
+    .map(([[name, email, title], o]) => ({ name, email, title, org: o.name, role: `${ORG_TYPES[o.type].short}${o.category ? ' · ' + titleCase(o.category) : ''}` }));
 }
 
-async function renderPublic(kind) {
-  const back = `<a class="btn sm" href="#">← Back to sign in</a>`;
-  if (kind === 'track') {
-    app().innerHTML = `<div class="content" style="margin:0 auto;max-width:860px"><div class="row">${back}</div><div class="page-head"><div><h1>Track cargo</h1><p>Public status by bill of lading or container number. No commercial or Customs data is shown.</p></div></div>
-      <form class="panel row" data-form="track"><input name="ref" id="f-ref" placeholder="e.g. AMLU046W001 or a container number" style="flex:1" value="${esc(view.trackRef || '')}" aria-label="B/L or container number"><button class="btn primary">Track</button></form><div id="track-out"></div></div>`;
-    if (view.trackRef) doTrack(view.trackRef);
-    return;
-  }
-  app().innerHTML = `<div class="content" style="margin:0 auto;max-width:860px"><div class="row">${back}</div><div class="page-head"><div><h1>Register your organisation</h1><p>Commercial participants apply online. The Port Authority verifies CAC and TIN before access is granted. Government agencies are onboarded by the Port Authority.</p></div></div>
-    <form class="panel stack" data-form="register"><div class="form-grid">
-      ${field('name', 'Organisation name', { required: true })}${field('type', 'Organisation type', { opts: ['SHIPPING', 'TERMINAL', 'FORWARDER', 'IMPORTER', 'BANK', 'TRANSPORTER'].map((t) => [t, ORG_TYPES[t].label]) })}
-      ${field('rcNumber', 'CAC registration number', { required: true, placeholder: 'RC 123456' })}${field('tin', 'Tax identification number (TIN)', { required: true, placeholder: '12345678-0001' })}
-      ${field('email', 'Organisation email', { type: 'email', required: true })}${field('phone', 'Phone', { placeholder: '+234…' })}
-      ${field('port', 'Port (terminal operators)', { opts: [['', '–'], ...Object.entries(PORTS).map(([k, p]) => [k, p.name])] })}${field('address', 'Address')}
-      ${field('adminName', 'Administrator name', { required: true })}${field('adminEmail', 'Administrator email', { type: 'email', required: true })}
-      ${field('password', 'Password (8+ characters)', { type: 'password', required: true })}</div>
-      <div class="row"><button class="btn primary">Submit application</button></div><div id="reg-out"></div></form></div>`;
+async function renderPublic() {
+  app().innerHTML = authFrame(`<div class="card-head"><h1>Track cargo</h1><p>Public status by bill of lading or container number. No commercial or Customs data is shown.</p></div>
+    <form class="row" data-form="track"><input name="ref" id="f-ref" placeholder="e.g. AMLU046W001 or a container number" style="flex:1 1 220px" value="${esc(view.trackRef || '')}" aria-label="B/L or container number"><button class="btn auth-btn" style="width:auto">Track</button></form><div id="track-out"></div>
+    <p class="small center" style="margin:6px 0 0"><a href="#signin">Sign in</a> for the full shipment record.</p>`, { wide: true });
+  if (view.trackRef) doTrack(view.trackRef);
 }
 async function doTrack(ref) {
   const out = document.getElementById('track-out'); if (!out) return;
@@ -170,17 +158,29 @@ async function afterSignIn(r, greet) {
   if (r && r.stage && r.stage !== 'full') { AUTH = { stage: r.stage }; S = null; location.hash = ''; return render(); }
   AUTH = null; S = await api.q('session'); api.live();
   if (greet) toast(`Signed in as ${S.user.name}, ${S.org.name}`);
-  if (!location.hash || /^#(invite|reset|forgot)/.test(location.hash)) location.hash = 'home';
+  if (!location.hash || /^#(invite|reset|forgot|signin|signup|register|welcome)/.test(location.hash)) location.hash = 'home';
   document.querySelector('.shell')?.remove(); render();
 }
 FORMS.login = async (fd) => { const { email, password } = fd2o(fd); await afterSignIn(await api.login(email, password)); };
-ACT.persona = async ({ email }) => { location.hash = ''; await afterSignIn(await api.login(email, CFG.demoPassword || DEMO_PASSWORD), true); };
-ACT.logout = () => { api.logout(); S = null; AUTH = null; location.hash = ''; render(); };
-ACT.switch = () => { api.logout(); S = null; AUTH = null; location.hash = ''; renderLogin(); };
+ACT.persona = async ({ email }) => { if (/^#(signin|signup)?$/.test(location.hash)) location.hash = 'home'; await afterSignIn(await api.login(email, CFG.demoPassword || DEMO_PASSWORD), true); };
+ACT.logout = () => { api.logout(); S = null; AUTH = null; document.querySelector('.shell')?.remove(); if (location.hash) location.hash = ''; else render(); };
+ACT.switch = () => { api.logout(); S = null; AUTH = null; document.querySelector('.shell')?.remove(); location.hash = 'signin'; render(); };
 ACT.menu = () => document.getElementById('rail').classList.toggle('open');
 ACT.go = ({ href }) => go(href);
 ACT.tab = ({ group, tab }) => { view.tab[group] = tab; document.querySelectorAll(`[data-pane][data-group="${group}"]`).forEach((p) => (p.hidden = p.dataset.pane !== tab)); document.querySelectorAll(`.tabs button[data-group="${group}"]`).forEach((b) => b.classList.toggle('on', b.dataset.tab === tab)); };
-FORMS.search = (fd) => { view.shipQ = fd.get('q'); go('shipments'); };
+// Global search: a B/L, container, declaration or consignee, or a date (2026-12-07, 07/12/2026, 7 Dec).
+FORMS.search = (fd) => {
+  const q = String(fd.get('q') || '').trim(); const day = parseDay(q);
+  if (day) { view.shipQ = ''; view.shipFrom = day; view.shipTo = day; view.shipDate = 'updated'; } else { view.shipQ = q; view.shipFrom = ''; view.shipTo = ''; }
+  go('shipments');
+};
+function parseDay(q) {
+  let m = q.match(/^(\d{4})-(\d{2})-(\d{2})$/); if (m) return q;
+  m = q.match(/^(\d{1,2})[/.](\d{1,2})[/.](\d{4})$/); if (m) return `${m[3]}-${m[2].padStart(2, '0')}-${m[1].padStart(2, '0')}`;
+  m = q.match(/^(\d{1,2})\s+([a-z]{3})[a-z]*\.?(?:\s+(\d{4}))?$/i);
+  if (m) { const mo = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'].indexOf(m[2].toLowerCase()); if (mo >= 0) return `${m[3] || new Date(S.now).getUTCFullYear()}-${String(mo + 1).padStart(2, '0')}-${m[1].padStart(2, '0')}`; }
+  return null;
+}
 FORMS.track = (fd) => { view.trackRef = fd.get('ref'); doTrack(view.trackRef); };
 FORMS.register = async (fd, f) => { const r = await api.register(fd2o(fd)); f.querySelector('#reg-out').innerHTML = `<div class="note">Application received (${esc(r.orgId)}). Status: <b>${esc(r.status)}</b>. The Port Authority has been notified to verify your CAC and TIN. Sign in as the Port Authority administrator to approve it.</div>`; f.reset(); };
 
@@ -192,27 +192,92 @@ const tile = (v, l, unit = '') => `<div class="tile"><span class="v num">${v ?? 
 // ------------------------------------------------------------------ views
 const VIEWS = {};
 
+const LEVELS = { overdue: ['Overdue', 'bad'], 'due-soon': ['Due within 6 h', 'act'], 'on-track': ['On track', 'ok'], normal: ['No deadline', ''] };
+const lvlOf = (i) => (!i.due ? 'normal' : i.overdue || S.now > i.due ? 'overdue' : i.due - S.now < 6 * 3600e3 ? 'due-soon' : 'on-track');
+const lvlChip = (l, items) => { const n = items.filter((i) => lvlOf(i) === l).length; return n ? `<span class="pill ${LEVELS[l][1]}">${LEVELS[l][0]}: ${n}</span>` : ''; };
 VIEWS.home = async () => {
-  const [wq, k, notes] = await Promise.all([api.q('workQueue'), api.q('kpis'), api.q('notifications')]);
+  const cargo = isType('FORWARDER', 'IMPORTER');
+  const [wq, k, notes, miss] = await Promise.all([api.q('workQueue'), api.q('kpis'), api.q('notifications'), cargo ? api.q('missing') : null]);
+  if (miss && miss.rows.length) wq.unshift({ title: `File missing documents for ${miss.rows.length} shipment(s)`, detail: `${miss.rows.reduce((x, r) => x + r.missing.length, 0)} document(s) or permits outstanding, e.g. ${miss.rows[0].missing.map((m) => m.label).slice(0, 2).join(', ')} for ${miss.rows[0].blNo}`, ref: { type: 'missing' }, action: 'See what’s missing', step: 3 });
   const mine = MY_STEPS[S.org.type] || [];
   return `${head(`Work queue`, `${esc(S.org.name)} · ${esc(S.org.typeLabel)}. Items appear here when a shipment needs your organisation’s action.`)}
   <div class="split"><div class="panel"><div class="panel-head"><h2>Needs your action <span class="muted num">(${wq.length})</span></h2></div>
-    ${wq.length ? `<div class="queue">${wq.map((i) => `<div class="qi"><span class="step" title="Step ${i.step} of 12">${String(i.step || '').padStart(2, '0')}</span><div style="min-width:0"><b>${esc(i.title)}</b><span>${esc(i.detail)}</span>${i.due ? `<div class="tiny ${i.overdue ? 'overdue' : 'muted'}">${i.overdue ? 'SLA breached · was due ' : 'SLA due '}${dt(i.due)}</div>` : ''}</div><button class="btn action sm" data-act="go" data-href="${refHref(i.ref)}">${esc(i.action)}</button></div>`).join('')}</div>` : `<div class="empty">Nothing is waiting on ${esc(S.org.name)} right now.</div>`}</div>
+    ${wq.length ? `<div class="levels">${lvlChip('overdue', wq)}${lvlChip('due-soon', wq)}${lvlChip('on-track', wq)}${lvlChip('normal', wq)}</div><div class="queue">${wq.map((i) => `<div class="qi lvl-${lvlOf(i)}"><span class="step" title="Step ${i.step} of 12">${String(i.step || '').padStart(2, '0')}</span><div style="min-width:0"><b>${esc(i.title)}</b><span>${esc(i.detail)}</span>${i.due ? `<div class="tiny ${i.overdue ? 'overdue' : 'muted'}">${i.overdue ? 'SLA breached · was due ' : 'SLA due '}${dt(i.due)}</div>` : ''}</div><button class="btn action sm" data-act="go" data-href="${refHref(i.ref)}">${esc(i.action)}</button></div>`).join('')}</div>` : `<div class="empty">Nothing is waiting on ${esc(S.org.name)} right now.</div>`}</div>
     <div class="stack"><div class="grid g2">${tile(k.totals.active, 'Active shipments')}${tile(hrs(k.avg.clearanceHours), 'Avg Customs clearance')}${tile(hrs(k.avg.dwellHours), 'Avg port dwell')}${tile(k.reusePct, 'Declaration data reused', '%')}</div>
       <div class="panel"><div class="panel-head"><h3>Latest notifications</h3><a href="#inbox" class="small">All</a></div>${notes.slice(0, 6).map((n) => `<div style="padding:7px 0;border-top:1px solid var(--line)"><div class="row"><b class="small" style="flex:1">${esc(n.title)}</b><span class="tiny muted">${ago(n.at, S.now)}</span></div><div class="small muted">${esc(n.body)}</div></div>`).join('') || '<div class="empty">No notifications</div>'}</div></div></div>
   <div class="panel"><div class="panel-head"><div><h2>The 12-step port transaction</h2><div class="muted small">Outlined steps are where ${esc(S.org.typeLabel.toLowerCase())} users act.</div></div><a class="btn sm" href="#shipments">Follow a shipment</a></div>${flowHtml(STEPS.map(([n, label, who]) => ({ n, label, who })), mine)}</div>`;
 };
-const refHref = (r) => (r.type === 'bl' ? `bl-${r.id}` : r.type === 'voyage' ? `voyage-${r.id}` : r.type === 'admin' ? 'access' : r.type === 'gate' ? 'gate' : r.type === 'payments' ? 'payments' : r.type === 'service' ? 'requests' : 'home');
+const refHref = (r) => (r.type === 'missing' ? 'missing' : r.type === 'bl' ? `bl-${r.id}` : r.type === 'voyage' ? `voyage-${r.id}` : r.type === 'admin' ? 'access' : r.type === 'gate' ? 'gate' : r.type === 'payments' ? 'payments' : r.type === 'service' ? 'requests' : 'home');
+
+// ---------------- Port Authority admin dashboard (control tower)
+VIEWS.control = async () => {
+  if (!isType('NPA', 'CUSTOMS', 'AUDIT')) return '<div class="panel empty">The admin dashboard is for the Port Authority, Customs and Audit.</div>';
+  const c = await api.q('control', dates('ctl')); const t = c.totals; const f = view.ctlFilter || 'permit';
+  const blocked = f === 'permit' ? c.blocked.filter((b) => b.permitMissing) : f === 'docs' ? c.blocked.filter((b) => b.blockers.some((x) => x.kind === 'DOCS')) : f === 'query' ? c.blocked.filter((b) => b.blockers.some((x) => x.kind === 'QUERY')) : c.blocked;
+  return `${head('Admin dashboard', `Port-wide control tower for ${esc(S.org.name)}: every open query, every blocked shipment and the pending work of each organisation.`, `<a class="btn" href="#reports">Reports</a>`)}
+  ${dateBar('ctl')}
+  <div class="grid g4">${tile(t.live, 'Live shipments')}${tile(t.blocked, 'Blocked from release')}${tile(t.permitBlocked, 'Blocked: permit missing')}${tile(t.queries, 'Open Customs queries')}${tile(t.pendingTasks, 'Pending tasks')}${tile(t.overdue, 'Overdue tasks')}${tile(t.docsMissing, 'Shipments missing documents')}${tile(t.registrations, 'Registrations to approve')}</div>
+  <div class="panel"><div class="panel-head"><div><h2>Blocked shipments <span class="muted num">(${blocked.length})</span></h2><div class="tiny muted">Shipments that cannot be released, with the reason. Permit gaps first.</div></div>
+    <div class="seg">${[['permit', `Permit missing (${t.permitBlocked})`], ['query', 'Customs query'], ['docs', 'Documents missing'], ['all', `All (${t.blocked})`]].map(([k, l]) => `<button type="button" class="${f === k ? 'on' : ''}" data-act="ctlf" data-f="${k}">${l}</button>`).join('')}</div></div>
+    <div class="table-wrap"><table><tr><th>B/L</th><th>Consignee / agent</th><th>Cargo</th><th>Stage</th><th>Why it is blocked</th><th>Updated</th></tr>${blocked.map((b) => `<tr class="click" data-href="bl-${b.id}"><td class="mono"><a href="#bl-${b.id}">${esc(b.blNo)}</a></td><td>${esc(b.consignee)}<div class="tiny muted">${esc(b.forwarder || 'No agent')}</div></td><td class="small">${esc(b.description)}<div class="tiny muted">HS ${esc(b.hsCode)}</div></td><td>${stagePill(b.stage)}</td><td class="small">${b.blockers.filter((x) => x.hard).map((x) => `<div><span class="pill ${x.kind === 'PERMIT' ? 'bad' : 'act'}">${esc(x.kind === 'PERMIT' ? 'Permit' : x.kind === 'QUERY' ? 'Query' : 'Docs')}</span> ${esc(x.label)}</div>`).join('')}${b.permitCats.map((cat) => agencyLink(cat, b.requested.includes(cat) ? 'REQUESTED' : null)).join('')}</td><td class="small">${dt(b.updatedAt)}</td></tr>`).join('') || '<tr><td colspan="6" class="empty">Nothing blocked in this view</td></tr>'}</table></div></div>
+  <div class="split"><div class="panel"><div class="panel-head"><h2>Open Customs queries <span class="muted num">(${c.queries.length})</span></h2><a class="small" href="#customs">Declarations</a></div>
+    <div class="table-wrap"><table><tr><th>Declaration</th><th>Agent</th><th>Query</th><th class="r">Open for</th></tr>${c.queries.map((q) => `<tr class="click" data-href="bl-${q.blId}"><td class="mono small"><a href="#bl-${q.blId}">${esc(q.declarationNo)}</a><div class="tiny muted">${esc(q.blNo)}</div></td><td class="small">${esc(q.agent || q.consignee)}</td><td class="small">${esc(q.question)}</td><td class="r"><span class="pill ${q.ageHours > 48 ? 'bad' : q.ageHours > 24 ? 'act' : ''}">${hrs(q.ageHours)}</span></td></tr>`).join('') || '<tr><td colspan="4" class="empty">No open queries</td></tr>'}</table></div></div>
+    <div class="panel"><div class="panel-head"><div><h2>Pending task level</h2><div class="tiny muted">Open work by organisation and urgency</div></div></div>
+    <div class="table-wrap"><table><tr><th>Organisation</th><th class="r">Open</th><th class="r">Overdue</th><th class="r">Due soon</th><th class="r">On track</th><th>Level</th></tr>${c.levels.map((r) => `<tr><td>${r.orgId ? `<a href="#profile-${r.orgId}">${esc(r.org)}</a>` : esc(r.org)}<div class="tiny muted">${esc(r.type)}</div></td><td class="r">${r.total}</td><td class="r">${r.overdue || ''}</td><td class="r">${r.dueSoon || ''}</td><td class="r">${r.onTrack || ''}</td><td><div class="lvlbar" title="${r.overdue} overdue, ${r.dueSoon} due soon, ${r.onTrack} on track"><i class="o" style="flex:${r.overdue}"></i><i class="d" style="flex:${r.dueSoon}"></i><i class="t" style="flex:${r.onTrack}"></i></div></td></tr>`).join('') || '<tr><td colspan="6" class="empty">No pending tasks</td></tr>'}</table></div></div></div>
+  ${c.finance ? `<div class="panel"><div class="panel-head"><div><h2>Payments overview</h2><div class="tiny muted">Visible to administrators only</div></div><a class="btn sm" href="#payments">Payments</a></div><div class="grid g4">${tile(money(c.finance.billed), 'Billed')}${tile(money(c.finance.collected), 'Collected')}${tile(money(c.finance.outstanding), 'Outstanding')}${tile(money(c.finance.awaitingSettlement), 'Awaiting bank settlement')}</div>
+    <div class="table-wrap"><table><tr><th>Beneficiary</th><th class="r">Billed</th><th class="r">Collected</th><th class="r">Collection rate</th></tr>${c.finance.byBeneficiary.map((b) => `<tr><td>${esc(b.beneficiary)}</td><td class="r">${money(b.billed)}</td><td class="r">${money(b.collected)}</td><td class="r">${b.billed ? Math.round((b.collected / b.billed) * 100) : 0}%</td></tr>`).join('')}</table></div></div>` : ''}
+  ${c.registrations.length ? `<div class="panel"><div class="panel-head"><h2>Registrations awaiting approval</h2><a class="btn sm" href="#access">Review</a></div>${c.registrations.map((r) => `<div class="row" style="padding:6px 0;border-top:1px solid var(--line)"><b class="small" style="flex:1">${esc(r.name)}</b><span class="small muted">${esc(r.type)}</span>${r.verified ? `<span class="pill ok">${r.verified === 'sms' ? 'Phone' : 'E-mail'} verified</span>` : ''}<span class="tiny muted">${dt(r.registeredAt)}</span></div>`).join('')}</div>` : ''}`;
+};
+ACT.ctlf = ({ f }) => { view.ctlFilter = f; render(true); };
+
+// ---------------- client side: what is missing on my shipments
+VIEWS.missing = async () => {
+  const m = await api.q('missing', dates('miss'));
+  return `${head('Missing documents & permits', `Every live shipment of ${esc(S.org.name)} with something still to file. Snap a photo or scan the page from your phone; it is attached to the shipment and sealed in the audit trail.`)}
+  ${dateBar('miss')}
+  ${m.rows.length ? m.rows.map((r) => `<div class="panel miss"><div class="panel-head"><div><a class="mono" href="#bl-${r.id}"><b>${esc(r.blNo)}</b></a> ${stagePill(r.stage)}<div class="small muted">${esc(r.consignee)} · ${esc(r.description)} · ${esc(r.vessel)} ${esc(r.voyageNo)}</div></div><span class="tiny muted">${r.onFile} on file</span></div>
+    <div class="miss-list">${r.missing.map((x) => `<div class="miss-item"><span class="pill bad">Missing</span><span style="flex:1"><b class="small">${esc(x.label)}</b>${x.agency ? `<br><a class="agency-link" href="${esc(x.agency.url)}" target="_blank" rel="noopener noreferrer">Get it from ${esc(x.agency.short)} ↗</a>` : ''}</span><button class="btn sm" data-act="scanbl" data-bl="${r.id}" data-no="${esc(r.blNo)}" data-kind="${x.kind}">📷 Snap / upload</button></div>`).join('')}
+    ${r.blockers.filter((b) => b.kind === 'PERMIT').map((b) => `<div class="miss-item"><span class="pill act">Permit</span><span style="flex:1" class="small">${esc(b.label)}</span><a class="btn sm" href="#bl-${r.id}">Request permit</a></div>`).join('')}</div></div>`).join('') : '<div class="panel empty">Nothing is missing. Every live shipment has its documents and permits on file.</div>'}`;
+};
+ACT.scanbl = ({ bl, no, kind }) => openScanner({ api, blId: bl, blNo: no, kind, onDone: () => render(true) });
+
+// ---------------- organisation / clearing agent profile
+VIEWS.profile = async (orgId) => {
+  const p = await api.q('profile', orgId ? { orgId } : {}); if (!p) return '<div class="panel empty">Profile not found.</div>';
+  const o = p.org; const pr = o.profile || {}; const st = p.stats; const agent = o.type === 'FORWARDER';
+  const expSoon = pr.licenceExpiry && Date.parse(pr.licenceExpiry) - S.now < 60 * 86400e3;
+  return `<div class="profile-hero"><div class="avatar">${esc(o.name.split(/\s+/).map((w) => w[0]).join('').slice(0, 2).toUpperCase())}</div><div style="flex:1;min-width:0"><div class="eyebrow">${agent ? 'Clearing agent profile' : 'Organisation profile'}</div><h1>${esc(o.name)}</h1><p class="muted">${esc(o.typeLabel)}${o.port ? ' · ' + esc(PORTS[o.port].name) : ''} · ${statusPill(o.status)} ${o.verified ? `<span class="pill ok">${o.verified.channel === 'sms' ? 'Phone' : 'E-mail'} verified</span>` : ''}</p></div>${p.editable ? '<button class="btn primary" data-act="editprofile">Edit profile</button>' : ''}</div>
+  ${st ? `<div class="grid g4">${tile(st.active, 'Active shipments')}${tile(st.closed, 'Completed shipments')}${tile(hrs(st.avgClearanceHours), 'Avg Customs clearance')}${tile(st.greenLanePct ?? '–', 'Green-lane rate', '%')}${tile(st.queryRatePct ?? '–', 'Declarations queried', '%')}${tile(st.discrepancies, 'Exam discrepancies')}${tile(st.documentsFiled, 'Documents filed')}${tile(st.missingDocs, 'Documents outstanding')}</div>` : ''}
+  <div class="split"><div class="panel"><h3>Company details</h3><dl class="kv">
+    ${agent ? `<dt>Customs licence</dt><dd class="mono">${esc(pr.licenceNo || 'Not provided')}${pr.licenceExpiry ? ` <span class="pill ${expSoon ? 'bad' : 'ok'}">valid to ${esc(pr.licenceExpiry)}</span>` : ''}</dd>` : ''}
+    <dt>CAC</dt><dd class="mono">${esc(o.rcNumber)}</dd><dt>TIN</dt><dd class="mono">${esc(o.tin)}</dd><dt>E-mail</dt><dd>${esc(o.email)}</dd><dt>Phone</dt><dd>${esc(o.phone || '–')}</dd><dt>Address</dt><dd>${esc(o.address || '–')}</dd>${pr.website ? `<dt>Website</dt><dd>${esc(pr.website)}</dd>` : ''}${pr.contactName ? `<dt>Main contact</dt><dd>${esc(pr.contactName)}</dd>` : ''}
+    <dt>On the platform since</dt><dd>${dt(o.approvedAt || o.registeredAt)}</dd></dl>${pr.about ? `<p class="small">${esc(pr.about)}</p>` : ''}</div>
+    <div class="stack">${agent ? `<div class="panel"><h3>Specialisms & ports</h3><div class="row">${(pr.specialisms || []).map((x) => `<span class="pill info">${esc(x)}</span>`).join('') || '<span class="muted small">None listed</span>'}</div><div class="row" style="margin-top:8px">${(pr.ports || st?.ports || []).map((x) => `<span class="pill">${esc(PORTS[x]?.name || x)}</span>`).join('')}</div>${st ? `<p class="tiny muted">Serving ${st.clients} client(s) on ${st.shipments} shipment(s).</p>` : ''}</div>` : ''}
+    <div class="panel"><h3>Team</h3>${p.team.map((u) => `<div class="row" style="padding:4px 0"><b class="small" style="flex:1">${esc(u.name)}</b><span class="small muted">${esc(u.title)}</span>${u.admin ? '<span class="pill">Admin</span>' : ''}</div>`).join('')}</div></div></div>`;
+};
+ACT.editprofile = async () => {
+  const p = await api.q('profile', {}); const o = p.org; const pr = o.profile || {}; const agent = o.type === 'FORWARDER';
+  openModal({ title: 'Edit company profile', sub: 'Shown to the Port Authority, Customs and the clients you work with.', wide: true, submit: 'Save profile',
+    body: `<div class="form-grid">${agent ? field('licenceNo', 'Customs licence number', { value: pr.licenceNo || '' }) + field('licenceExpiry', 'Licence valid to', { type: 'date', value: pr.licenceExpiry || '' }) : ''}${field('contactName', 'Main contact', { value: pr.contactName || '' })}${field('phone', 'Phone', { value: o.phone || '' })}${field('address', 'Address', { value: o.address || '', full: true })}${field('website', 'Website', { value: pr.website || '' })}${agent ? field('specialisms', 'Specialisms (comma separated)', { value: (pr.specialisms || []).join(', '), placeholder: 'Food & pharma, Vehicles, Reefer' }) : ''}${field('about', 'About', { type: 'textarea', value: pr.about || '', full: true })}</div>
+      ${agent ? `<fieldset class="f full"><legend class="small">Ports served</legend><div class="row">${Object.entries(PORTS).map(([k, v]) => `<label class="small"><input type="checkbox" name="ports" value="${k}" ${(pr.ports || []).includes(k) ? 'checked' : ''}> ${esc(v.name)}</label>`).join('')}</div></fieldset>` : ''}`,
+    onSubmit: async (fd) => { const o2 = fd2o(fd); o2.ports = fd.getAll('ports'); if (!agent) { delete o2.ports; } await cmd('org.profile.update', o2, 'Profile saved'); render(true); } });
+};
+VIEWS.agents = async () => {
+  const list = await api.q('agents');
+  return `${head('Clearing agents', 'Licensed clearing agents on the platform with their record: volume, clearance speed, green-lane rate and how often declarations are queried.')}
+  <div class="table-wrap"><table><thead><tr><th>Agent</th><th>Licence</th><th class="r">Shipments</th><th class="r">Active</th><th class="r">Avg clearance</th><th class="r">Green lane</th><th class="r">Queried</th><th class="r">Docs outstanding</th></tr></thead><tbody>${list.map((a) => `<tr class="click" data-href="profile-${a.id}"><td><a href="#profile-${a.id}">${esc(a.name)}</a></td><td class="mono small">${esc(a.licenceNo || '–')}</td><td class="r">${a.shipments}</td><td class="r">${a.active}</td><td class="r">${hrs(a.avgClearanceHours)}</td><td class="r">${a.greenLanePct ?? '–'}%</td><td class="r">${a.queryRatePct ?? '–'}%</td><td class="r">${a.missingDocs}</td></tr>`).join('')}</tbody></table></div>`;
+};
 
 VIEWS.shipments = async () => {
-  const list = await api.q('shipments', { q: view.shipQ || '', stage: view.shipStage || '' });
+  const list = await api.q('shipments', { q: view.shipQ || '', stage: view.shipStage || '', from: view.shipFrom || '', to: view.shipTo || '', dateField: view.shipDate || '' });
   return `${head('Shipments', 'Every bill of lading your organisation is a party to, with its live stage across all agencies.', can('manifest.submit') ? `<a class="btn primary" href="#voyages">File a manifest</a>` : '')}
-  <form class="row" data-form="shipfilter"><input name="q" id="f-shipq" value="${esc(view.shipQ || '')}" placeholder="Filter by B/L, container, consignee…" style="flex:1 1 240px" aria-label="Filter"><select name="stage" id="f-shipstage" aria-label="Stage"><option value="">All stages</option>${Object.entries(STAGES).map(([k, [l]]) => `<option value="${k}" ${view.shipStage === k ? 'selected' : ''}>${l}</option>`).join('')}</select><button class="btn">Apply</button>${view.shipQ || view.shipStage ? `<button class="btn ghost" type="button" data-act="clearship">Clear</button>` : ''}</form>
+  <form class="row" data-form="shipfilter"><input name="q" id="f-shipq" value="${esc(view.shipQ || '')}" placeholder="Filter by B/L, container, consignee…" style="flex:1 1 240px" aria-label="Filter"><select name="stage" id="f-shipstage" aria-label="Stage"><option value="">All stages</option>${Object.entries(STAGES).map(([k, [l]]) => `<option value="${k}" ${view.shipStage === k ? 'selected' : ''}>${l}</option>`).join('')}</select><select name="dateField" aria-label="Date of"><option value="updated" ${view.shipDate === 'updated' || !view.shipDate ? 'selected' : ''}>Last updated</option><option value="manifested" ${view.shipDate === 'manifested' ? 'selected' : ''}>Manifested</option><option value="eta" ${view.shipDate === 'eta' ? 'selected' : ''}>Vessel ETA</option></select><label class="small">From <input type="date" name="from" value="${esc(view.shipFrom || '')}"></label><label class="small">To <input type="date" name="to" value="${esc(view.shipTo || '')}"></label><button class="btn">Apply</button>${view.shipQ || view.shipStage || view.shipFrom || view.shipTo ? `<button class="btn ghost" type="button" data-act="clearship">Clear</button>` : ''}</form>
+  ${view.shipFrom || view.shipTo ? `<div class="small muted">${list.length} shipment(s) ${esc({ eta: 'with vessel ETA', manifested: 'manifested' }[view.shipDate] || 'updated')} ${view.shipFrom ? 'from ' + esc(view.shipFrom) : ''} ${view.shipTo ? 'to ' + esc(view.shipTo) : ''}</div>` : ''}
   <div class="table-wrap"><table><thead><tr><th>B/L</th><th>Consignee</th><th>Cargo</th><th>Vessel / voyage</th><th class="r">Ctrs</th><th>Lane</th><th>Stage</th><th class="r">Unpaid</th><th>Updated</th></tr></thead><tbody>
   ${list.map((b) => `<tr class="click" data-href="bl-${b.id}"><td class="mono"><a href="#bl-${b.id}">${esc(b.blNo)}</a></td><td>${esc(b.consignee)}<div class="tiny muted">${esc(b.forwarder || 'No forwarder')}</div></td><td>${esc(b.description)}<div class="tiny muted">HS ${esc(b.hsCode)}</div></td><td>${esc(b.vessel)} <span class="muted">${esc(b.voyageNo)}</span><div class="tiny muted">${esc(PORTS[b.port].name)}</div></td><td class="r">${b.containers} <span class="muted tiny">(${b.teu} TEU)</span></td><td>${lane(b.lane)}</td><td>${stagePill(b.stage)}</td><td class="r">${b.unpaid ? money(b.unpaid) : '<span class="muted">–</span>'}</td><td class="small muted">${ago(b.updatedAt, S.now)}</td></tr>`).join('') || `<tr><td colspan="9" class="empty">No shipments match.</td></tr>`}</tbody></table></div>`;
 };
-FORMS.shipfilter = (fd) => { view.shipQ = fd.get('q'); view.shipStage = fd.get('stage'); render(); };
-ACT.clearship = () => { view.shipQ = ''; view.shipStage = ''; render(); };
+FORMS.shipfilter = (fd) => { view.shipQ = fd.get('q'); view.shipStage = fd.get('stage'); view.shipFrom = fd.get('from'); view.shipTo = fd.get('to'); view.shipDate = fd.get('dateField'); render(); };
+ACT.clearship = () => { view.shipQ = ''; view.shipStage = ''; view.shipFrom = ''; view.shipTo = ''; render(); };
 
 // ---------------- shipment detail
 VIEWS.bl = async (id) => {
@@ -221,13 +286,15 @@ VIEWS.bl = async (id) => {
   const { bl, voyage: v, declaration: decl } = d;
   const acts = blActions(d);
   const steps = blSteps(d);
-  const unpaidMine = d.invoices.filter((i) => i.status === 'UNPAID' && i.payerOrgId === S.org.id);
+  const unpaidMine = d.financeVisible ? d.invoices.filter((i) => i.status === 'UNPAID' && i.payerOrgId === S.org.id) : [];
+  const dc = d.documents; const cargoSide = [bl.forwarderOrgId, bl.consigneeOrgId].includes(S.org.id);
   return `<div class="row"><a href="#shipments" class="small">← Shipments</a></div>
   <div class="page-head"><div><div class="eyebrow">Bill of lading · trace TRC-${esc(bl.blNo)}</div><div class="row" style="margin-top:2px"><h1 class="mono">${esc(bl.blNo)}</h1>${stagePill(bl.stage)}${decl ? lane(decl.lane) : ''}</div><p>${esc(bl.description)} · ${bl.containerIds.length} container(s) · ${esc(v.vesselName)} voy. ${esc(v.voyageNo)} → ${esc(v.portName)}</p></div>
     <div class="row">${acts.map((a) => `<button class="btn ${a.primary ? 'action' : ''}" data-act="${a.act}" ${a.data || ''}>${esc(a.label)}</button>`).join('')}</div></div>
+  ${cargoSide && dc.missing.length ? `<div class="alert warn"><div><b>${dc.missing.length} document(s) missing</b><div class="small">${dc.missing.map((m) => esc(m.label)).join(' · ')}</div></div><button class="btn action sm" data-act="scan" data-kind="${dc.missing[0].kind}">Snap or upload now</button></div>` : ''}
   <div class="panel">${flowHtml(steps)}</div>
   <div class="split"><div class="stack">
-    ${tabs('bl', [['ov', 'Overview'], ['ctr', `Containers (${d.containers.length})`], ['decl', 'Declaration'], ['svc', `Requests (${d.services.length})`], ['inv', `Charges (${d.invoices.length})`], ['tl', `Timeline (${d.timeline.length})`]], 'ov')}
+    ${tabs('bl', [['ov', 'Overview'], ['ctr', `Containers (${d.containers.length})`], ['decl', 'Declaration'], ['svc', `Requests (${d.services.length})`], ['docs', `Documents (${dc.items.filter((i) => i.ok).length}/${dc.items.length})`], ['inv', `Charges (${d.invoices.length})`], ['tl', `Timeline (${d.timeline.length})`]], 'ov')}
     ${pane('bl', 'ov', 'ov', `<div class="grid g2"><div class="panel"><h3>Cargo & parties</h3><dl class="kv"><dt>Shipper</dt><dd>${esc(bl.shipper)}</dd><dt>Consignee</dt><dd>${esc(bl.consigneeName)}${bl.consigneeOrgId ? ' <span class="reuse-tag">registered</span>' : ''}<div class="tiny muted">TIN ${esc(bl.consigneeTin || '–')}</div></dd><dt>Notify</dt><dd>${esc(bl.notifyParty)}</dd><dt>Forwarder</dt><dd>${esc(bl.forwarder || 'Not nominated')}</dd><dt>Goods</dt><dd>${esc(bl.description)}</dd><dt>HS heading</dt><dd class="mono">${esc(bl.hsCode)} <span class="muted">${esc(d.tariff?.desc || '')}</span></dd><dt>Packages</dt><dd class="num">${bl.packages} ${esc(bl.packageType)}</dd><dt>Gross weight</dt><dd class="num">${bl.grossWeightKg.toLocaleString()} kg</dd><dt>Port of loading</dt><dd class="mono">${esc(bl.portOfLoading)}</dd></dl></div>
       <div class="panel"><h3>Vessel call</h3><dl class="kv"><dt>Vessel</dt><dd><a href="#voyage-${v.id}">${esc(v.vesselName)}</a> <span class="mono muted">IMO ${esc(v.imo)}</span></dd><dt>Voyage</dt><dd>${esc(v.voyageNo)}</dd><dt>Carrier</dt><dd>${esc(v.shipping)}</dd><dt>Terminal</dt><dd>${esc(v.terminal)}</dd><dt>Berth</dt><dd class="mono">${esc(v.berth || 'Not allocated')}</dd><dt>ETA / ATA</dt><dd>${dt(v.eta)} / ${dt(v.ata)}</dd><dt>Status</dt><dd>${statusPill(v.status)}</dd></dl>
       ${d.releaseOrder ? `<div class="note" style="margin-top:12px">Release order <b class="mono">${esc(d.releaseOrder.no)}</b> issued ${dt(d.releaseOrder.at)}.</div>` : ''}
@@ -236,15 +303,38 @@ VIEWS.bl = async (id) => {
     ${pane('bl', 'ctr', 'ov', `<div class="table-wrap"><table><tr><th>Container</th><th>Size/type</th><th>Seal</th><th>Location</th><th>Status</th><th>Gate pass</th><th>Truck</th></tr>${d.containers.map((c) => `<tr><td class="mono">${esc(c.no)}</td><td>${c.size}ft ${esc(c.type)}</td><td class="mono small">${esc(c.sealNo)}</td><td class="mono">${esc(c.location || (c.status === 'GATED_OUT' ? 'Out ' + dt(c.gateOutAt) : '–'))}</td><td>${statusPill(c.status)}</td><td>${c.gatePass ? `<span class="mono">${esc(c.gatePass.token)}</span> ${statusPill(c.gatePass.status)}<div class="tiny muted">valid to ${dt(c.gatePass.expiresAt)}</div>` : '<span class="muted">–</span>'}</td><td>${(c.gatePass?.truck || bl.trucks.find((t) => t.containerNo === c.no)) ? (() => { const t = c.gatePass?.truck || bl.trucks.find((x) => x.containerNo === c.no); return `<span class="mono">${esc(t.plate)}</span><div class="tiny muted">${esc(t.driver)}, slot ${dt(t.slotAt)}</div>`; })() : '<span class="muted">–</span>'}</td></tr>`).join('')}</table></div>
       ${d.containers.some((c) => c.moves.length) ? `<div class="panel"><h3>Container moves</h3><div class="table-wrap"><table><tr><th>Time</th><th>Container</th><th>From</th><th>To</th><th>Reason</th></tr>${d.containers.flatMap((c) => c.moves.map((m) => ({ ...m, no: c.no }))).sort((a, b) => a.at - b.at).map((m) => `<tr><td class="small">${dt(m.at)}</td><td class="mono">${esc(m.no)}</td><td class="mono">${esc(m.from || '–')}</td><td class="mono">${esc(m.to || '–')}</td><td>${esc(m.reason)}</td></tr>`).join('')}</table></div></div>` : ''}`)}
     ${pane('bl', 'decl', 'ov', declHtml(d))}
+    ${pane('bl', 'docs', 'ov', docsHtml(d))}
     ${pane('bl', 'svc', 'ov', d.services.length ? `<div class="table-wrap"><table><tr><th>Request</th><th>From → To</th><th>Status</th><th>Requested</th><th>SLA</th><th>Decision</th></tr>${d.services.map((s) => `<tr><td><b>${esc(s.label)}</b><div class="tiny muted mono">${esc(s.id)}</div></td><td class="small">${esc(s.requester)} → ${esc(s.decider)}</td><td>${statusPill(s.status)}</td><td class="small">${dt(s.requestedAt)}</td><td class="small">${s.decidedAt ? (s.slaMet ? '<span class="pill ok">Met</span>' : '<span class="pill bad">Breached</span>') : S.now > s.slaDueAt ? '<span class="pill bad">Overdue</span>' : 'due ' + dt(s.slaDueAt)}</td><td class="small">${s.decision ? esc(s.decision.note || '') : ''}${s.deciderOrgId === S.org.id && s.status === 'PENDING' ? `<button class="btn action sm" data-act="decide" data-id="${s.id}">Decide</button>` : ''}</td></tr>`).join('')}</table></div>` : '<div class="panel empty">No service requests yet.</div>')}
-    ${pane('bl', 'inv', 'ov', d.invoices.length ? `<div class="table-wrap"><table><tr><th>Invoice</th><th>Charge</th><th>Beneficiary</th><th>Status</th><th class="r">Amount</th></tr>${d.invoices.map((i) => `<tr><td class="mono small">${esc(i.no)}<div class="tiny muted">RRR ${esc(i.rrr)}</div></td><td>${esc(i.label)}<div class="tiny muted">${i.lines.map((l) => esc(l.desc)).join(' · ')}</div></td><td class="small">${esc(i.beneficiary)}</td><td>${statusPill(i.status)}</td><td class="r">${money(i.total)}</td></tr>`).join('')}<tr><td colspan="4" class="r"><b>Total</b> <span class="muted small">(unpaid ${money(d.invoices.filter((i) => i.status === 'UNPAID').reduce((a, i) => a + i.total, 0))})</span></td><td class="r"><b>${money(d.invoices.reduce((a, i) => a + i.total, 0))}</b></td></tr></table></div>${unpaidMine.length ? `<div class="row"><button class="btn action" data-act="pay" data-ids="${unpaidMine.map((i) => i.id).join(',')}">Pay ${unpaidMine.length} invoice(s) in one transaction</button></div>` : ''}` : '<div class="panel empty">No charges yet. Invoices are raised automatically as each party’s service is rendered.</div>')}
+    ${pane('bl', 'inv', 'ov', d.invoices.length ? `<div class="table-wrap"><table><tr><th>Invoice</th><th>Charge</th><th>Beneficiary</th><th>Status</th><th class="r">Amount</th></tr>${d.invoices.map((i) => `<tr><td class="mono small">${esc(i.no)}<div class="tiny muted">RRR ${esc(i.rrr)}</div></td><td>${esc(i.label)}<div class="tiny muted">${i.lines.map((l) => esc(l.desc)).join(' · ')}</div></td><td class="small">${esc(i.beneficiary)}</td><td>${statusPill(i.status)}</td><td class="r">${money(i.total)}</td></tr>`).join('')}<tr><td colspan="4" class="r"><b>Total</b> <span class="muted small">(unpaid ${d.financeVisible ? money(d.invoices.filter((i) => i.status === 'UNPAID').reduce((a, i) => a + i.total, 0)) : '–'})</span></td><td class="r"><b>${money(d.financeVisible ? d.invoices.reduce((a, i) => a + i.total, 0) : null)}</b></td></tr></table></div>${d.financeVisible ? '' : '<div class="note small">Amounts and payment are visible to your organisation’s administrators only.</div>'}${unpaidMine.length ? `<div class="row"><button class="btn action" data-act="pay" data-ids="${unpaidMine.map((i) => i.id).join(',')}">Pay ${unpaidMine.length} invoice(s) in one transaction</button></div>` : ''}` : '<div class="panel empty">No charges yet. Invoices are raised automatically as each party’s service is rendered.</div>')}
     ${pane('bl', 'tl', 'ov', `<div class="panel">${timelineHtml(d.timeline)}</div>`)}
   </div>
   <div class="stack"><div class="panel"><div class="panel-head"><h3>Release conditions</h3>${d.checklist.released ? '<span class="pill ok">Released</span>' : d.checklist.ready ? '<span class="pill act">Ready for release order</span>' : `<span class="pill">${d.checklist.items.filter((i) => i.ok).length}/7 met</span>`}</div>
     <div class="check">${d.checklist.items.map((i) => `<div class="ck ${i.ok ? 'ok' : 'no'}"><span class="ico">${i.ok ? '✓' : ''}</span><div><b class="small">${esc(i.label)}</b><small>${esc(i.detail || (i.ok ? 'Done' : 'Pending'))}</small></div><span class="tiny muted">${esc(ORG_TYPES[i.owner]?.short || '')}</span></div>`).join('')}</div>
     <p class="tiny muted" style="margin:8px 0 0">The Port Authority issues one release order when all seven are met, replacing separate paper approvals.</p></div>
-    ${d.permits.length || bl.permitsRequired.length ? `<div class="panel"><h3>Agency permits</h3>${bl.permitsRequired.map((cat) => { const p = d.permits.find((x) => x.cat === cat); return `<div class="row" style="padding:6px 0"><b class="small" style="flex:1">${esc(titleCase(cat))}</b>${p ? statusPill(p.status) : '<span class="pill act">Not requested</span>'}${p?.no ? `<span class="mono tiny">${esc(p.no)}</span>` : ''}</div>`; }).join('')}</div>` : ''}
+    ${d.permits.length || bl.permitsRequired.length ? `<div class="panel"><h3>Agency permits</h3>${bl.permitsRequired.map((cat) => { const p = d.permits.find((x) => x.cat === cat); return `<div class="row" style="padding:6px 0"><b class="small" style="flex:1">${esc(titleCase(cat))}</b>${p ? statusPill(p.status) : '<span class="pill act">Not requested</span>'}${p?.no ? `<span class="mono tiny">${esc(p.no)}</span>` : ''}</div>${agencyLink(cat, p?.status)}`; }).join('')}</div>` : ''}
+    ${d.blockers.length ? `<div class="panel"><h3>Holding up release</h3>${d.blockers.map((b) => `<div class="row" style="padding:5px 0;align-items:flex-start"><span class="pill ${b.hard ? 'bad' : ''}">${b.hard ? 'Blocked' : 'Waiting'}</span> <span class="small" style="flex:1">${esc(b.label.replace(/^Waiting: /, ''))}</span></div>`).join('')}</div>` : ''}
   </div></div>`;
+};
+
+// Direct link to the agency that issues a permit (e.g. NAFDAC for food and drugs), shown wherever a permit
+// is required or requested.
+function agencyLink(cat, status) {
+  const a = AGENCY_PORTALS[cat]; if (!a) return '';
+  const verb = status === 'APPROVED' ? 'View' : status === 'REQUESTED' ? 'Requested: follow up with' : 'Apply with';
+  return `<a class="agency-link" href="${esc(a.url)}" target="_blank" rel="noopener noreferrer">${verb} ${esc(a.short)} ↗<span class="tiny muted"> ${esc(a.name)}</span></a>`;
+}
+function docsHtml(d) {
+  const dc = d.documents; const canFile = can('document.attach');
+  return `<div class="panel"><div class="panel-head"><div><h3>Supporting documents</h3><div class="tiny muted">Form M, PAAR, invoice, packing list and any agency permit. Each file is sealed with its SHA-256 digest in the audit trail.</div></div>${canFile ? `<button class="btn action sm" data-act="scan" data-kind="${dc.missing[0]?.kind || 'OTHER'}">📷 Snap, scan or upload</button>` : ''}</div>
+    <div class="check">${dc.items.map((i) => `<div class="ck ${i.ok ? 'ok' : 'no'}"><span class="ico">${i.ok ? '✓' : ''}</span><div><b class="small">${esc(i.label)}</b><small>${i.ok ? esc(i.how === 'uploaded' ? `Uploaded (${i.docs.length})` : i.how) : `Missing · ${esc(i.hint)}`}</small>${i.agency && !i.ok ? agencyLink(i.permit, d.bl.permits[i.permit]?.status) : ''}</div>${!i.ok && canFile ? `<button class="btn sm" data-act="scan" data-kind="${i.kind}">Add</button>` : ''}</div>`).join('')}</div></div>
+    ${dc.docs.length ? `<div class="table-wrap"><table><tr><th>Document</th><th>Filed by</th><th>How</th><th>Size</th><th>Filed</th><th>SHA-256</th><th></th></tr>${dc.docs.map((x) => `<tr><td><b class="small">${esc(x.kindLabel)}</b><div class="tiny muted">${esc(x.name)}</div></td><td class="small">${esc(x.byName)}<div class="tiny muted">${esc(x.byOrg)}</div></td><td class="small">${esc(x.source === 'scan' ? 'Scanned' : x.source === 'camera' ? 'Photo' : 'File')} · ${x.pages} p · ${esc(x.mime === 'application/pdf' ? 'PDF' : 'JPEG')}</td><td class="small">${Math.round(x.size / 1024)} KB</td><td class="small">${dt(x.at)}</td><td class="mono tiny">${esc(x.digest.slice(0, 16))}…</td><td><button class="btn sm" data-act="viewdoc" data-ref="${esc(x.storeRef)}" data-name="${esc(x.name)}">View</button></td></tr>`).join('')}</table></div>` : ''}`;
+}
+ACT.scan = ({ kind }) => { const d = view.cur; openScanner({ api, blId: d.bl.id, blNo: d.bl.blNo, kind: kind || 'OTHER', onDone: () => { view.tab.bl = 'docs'; render(true); } }); };
+ACT.viewdoc = async ({ ref, name }) => {
+  const f = await api.getDoc(ref);
+  const bytes = Uint8Array.from(atob(f.data), (c) => c.charCodeAt(0)); const url = URL.createObjectURL(new Blob([bytes], { type: f.mime }));
+  openModal({ title: name || 'Document', sub: `SHA-256 <span class="mono">${esc(f.digest)}</span>`, wide: true, cancel: 'Close',
+    body: f.mime.startsWith('image/') ? `<img src="${url}" alt="${esc(name)}" style="max-width:100%;border-radius:6px;border:1px solid var(--line)">` : `<p>PDF document.</p><a class="btn primary" href="${url}" download="${esc((name || 'document').replace(/[^\w.-]+/g, '_'))}.pdf">Download PDF</a>` });
 };
 
 function declHtml(d) {
@@ -267,7 +357,7 @@ function blActions(d) {
   if (cargo && isType('FORWARDER', 'IMPORTER')) {
     if (!x) a.push({ act: 'lodge', label: 'Lodge declaration', primary: true });
     if (x?.status === 'QUERIED' && x.lodgedBy === me) a.push({ act: 'respond', label: 'Answer Customs query', primary: true });
-    const unpaid = d.invoices.filter((i) => i.status === 'UNPAID' && i.payerOrgId === me); if (unpaid.length) a.push({ act: 'pay', label: `Pay ${money(unpaid.reduce((s, i) => s + i.total, 0))}`, primary: true, data: `data-ids="${unpaid.map((i) => i.id).join(',')}"` });
+    const unpaid = d.financeVisible ? d.invoices.filter((i) => i.status === 'UNPAID' && i.payerOrgId === me) : []; if (unpaid.length) a.push({ act: 'pay', label: `Pay ${money(unpaid.reduce((s, i) => s + i.total, 0))}`, primary: true, data: `data-ids="${unpaid.map((i) => i.id).join(',')}"` });
     if (x && bl.permitsRequired.some((c) => !d.permits.find((p) => p.cat === c && p.status !== 'REJECTED'))) a.push({ act: 'permit', label: 'Request permit' });
     if (x && (!bl.deliveryOrder || bl.deliveryOrder.status === 'REJECTED')) a.push({ act: 'reqdo', label: 'Request delivery order' });
     if (bl.milestones.customsReleased && !d.services.some((s) => s.type === 'TRUCK_BOOKING' && s.status !== 'REJECTED')) a.push({ act: 'trucks', label: 'Book trucks' });
@@ -401,9 +491,10 @@ VIEWS.customs = async () => {
 ACT.declf = ({ k }) => { view.declFilter = k; render(true); };
 
 VIEWS.requests = async () => {
-  const list = await api.q('services'); const pend = list.filter((s) => s.status === 'PENDING');
+  const list = await api.q('services', dates('req')); const pend = list.filter((s) => s.status === 'PENDING');
   const row = (s) => `<tr><td><b>${esc(s.label)}</b><div class="tiny muted mono">${esc(s.id)}</div></td><td class="mono">${s.blId ? `<a href="#bl-${s.blId}">${esc(s.subject)}</a>` : `<a href="#voyage-${s.voyageId}">${esc(s.subject)}</a>`}</td><td class="small">${esc(s.requester)} → ${esc(s.decider)}</td><td>${statusPill(s.status)}</td><td class="small">${dt(s.requestedAt)}</td><td class="small">${s.decidedAt ? (s.slaMet ? '<span class="pill ok">Met</span>' : '<span class="pill bad">Breached</span>') : S.now > s.slaDueAt ? '<span class="pill bad">Overdue</span>' : 'due ' + dt(s.slaDueAt)}</td><td>${s.canDecide ? `<button class="btn action sm" data-act="decide" data-id="${s.id}">Decide</button>` : esc(s.decision?.note || '')}</td></tr>`;
   return `${head('Service requests', 'Berths, permits, delivery orders, exam positioning and truck bookings, each routed to the organisation that decides it, with an SLA clock.')}
+  ${dateBar('req')}
   <div class="panel"><h2>Open <span class="muted num">(${pend.length})</span></h2></div><div class="table-wrap"><table><tr><th>Request</th><th>Subject</th><th>From → To</th><th>Status</th><th>Requested</th><th>SLA</th><th></th></tr>${pend.map(row).join('') || '<tr><td colspan="7" class="empty">No open requests</td></tr>'}</table></div>
   <h2>Decided</h2><div class="table-wrap"><table><tr><th>Request</th><th>Subject</th><th>From → To</th><th>Status</th><th>Requested</th><th>SLA</th><th>Note</th></tr>${list.filter((s) => s.status !== 'PENDING').slice(0, 60).map(row).join('')}</table></div>`;
 };
@@ -438,9 +529,10 @@ FORMS.gate = async (fd) => { const o = fd2o(fd); const r = await api.cmd('gate.o
 
 // ---------------- payments
 VIEWS.payments = async () => {
-  const [invs, pays] = await Promise.all([api.q('invoices'), api.q('payments')]);
+  const [invs, pays] = await Promise.all([api.q('invoices'), api.q('payments', dates('pay'))]);
   const payable = invs.filter((i) => i.canPay); const recon = pays.filter((p) => p.canReconcile);
-  return `${head('Payments', 'Port, Customs, terminal and carrier charges raised automatically by the platform. Pay several in one transaction; banks reconcile and settle to each beneficiary.')}
+  return `${head('Payments', 'Port, Customs, terminal and carrier charges raised automatically by the platform. Pay several in one transaction; banks reconcile and settle to each beneficiary. Visible to administrators only.')}
+  ${dateBar('pay')}
   <div class="grid g4">${tile(money(invs.filter((i) => i.status === 'UNPAID').reduce((a, i) => a + i.total, 0)), 'Outstanding')}${tile(money(invs.filter((i) => i.status !== 'UNPAID').reduce((a, i) => a + i.total, 0)), 'Collected')}${tile(pays.length, 'Payments')}${tile(pays.filter((p) => p.status === 'RECONCILED').length + '/' + pays.length, 'Reconciled')}</div>
   ${payable.length ? `<div class="panel"><div class="panel-head"><h2>Invoices to pay</h2><button class="btn action" data-act="paysel">Pay selected</button></div><div class="table-wrap"><table><tr><th></th><th>Invoice</th><th>Charge</th><th>B/L</th><th>Beneficiary</th><th>Due</th><th class="r">Amount</th></tr>${payable.map((i) => `<tr><td><input type="checkbox" class="paychk" value="${i.id}" checked aria-label="Select ${esc(i.no)}"></td><td class="mono small">${esc(i.no)}</td><td>${esc(i.label)}</td><td class="mono"><a href="#bl-${i.blId}">${esc(i.blNo)}</a></td><td class="small">${esc(i.beneficiary)}</td><td class="small">${dt(i.dueAt)}</td><td class="r">${money(i.total)}</td></tr>`).join('')}</table></div></div>` : ''}
   ${recon.length ? `<div class="panel"><div class="panel-head"><h2>Awaiting reconciliation</h2><button class="btn action" data-act="recon" data-ids="${recon.map((p) => p.id).join(',')}">Reconcile and settle ${recon.length}</button></div></div>` : ''}
@@ -450,11 +542,19 @@ VIEWS.payments = async () => {
 ACT.paysel = () => { const ids = [...document.querySelectorAll('.paychk:checked')].map((c) => c.value); if (!ids.length) return toast('Select at least one invoice', 'err'); ACT.pay({ ids: ids.join(',') }); };
 ACT.recon = ({ ids }) => cmd('payment.reconcile', { paymentIds: ids.split(',') }, 'Payments reconciled and settled to beneficiaries');
 
+// ---------------- date filter shared by lists (search by date)
+view.dates = {};
+const dateBar = (key, extra = '') => { const f = view.dates[key] || {}; return `<form class="row datef" data-form="datef" data-key="${key}">${extra}<label class="small">From <input type="date" name="from" value="${esc(f.from || '')}"></label><label class="small">To <input type="date" name="to" value="${esc(f.to || '')}"></label><button class="btn sm">Apply</button>${f.from || f.to || f.q ? `<button class="btn sm ghost" type="button" data-act="dateclear" data-key="${key}">Clear</button>` : ''}</form>`; };
+FORMS.datef = (fd, f) => { view.dates[f.dataset.key] = Object.fromEntries([...fd.entries()].map(([k, v]) => [k, String(v).trim()])); render(true); };
+ACT.dateclear = ({ key }) => { view.dates[key] = {}; render(true); };
+const dates = (key) => { const f = view.dates[key] || {}; return Object.fromEntries(Object.entries(f).filter(([, v]) => v)); };
+
 // ---------------- notifications, audit
 VIEWS.inbox = async () => {
-  const list = await api.q('notifications');
+  const list = await api.q('notifications', dates('inbox'));
   return `${head('Notifications', `Every event that concerns ${esc(S.org.name)}. Copies go by e-mail and SMS (simulated; see Integrations).`, `<button class="btn" data-act="readall">Mark all read</button>`)}
-  <div class="panel">${list.map((n) => `<div class="row" style="padding:9px 0;border-top:1px solid var(--line);align-items:flex-start;${n.read ? 'opacity:.7' : ''}"><span class="pill ${n.severity === 'action' ? 'act' : n.severity === 'success' ? 'ok' : n.severity === 'warning' ? 'bad' : 'info'}">${esc(titleCase(n.severity))}</span><div style="flex:1;min-width:0"><b class="small">${esc(n.title)}</b><div class="small muted">${esc(n.body)}</div></div><span class="tiny muted">${dt(n.at)}</span>${n.ref ? `<a class="btn sm" href="#${refHref(n.ref)}">Open</a>` : ''}</div>`).join('') || '<div class="empty">No notifications</div>'}</div>`;
+  ${dateBar('inbox', `<input name="q" placeholder="Search notifications" value="${esc(view.dates.inbox?.q || '')}" aria-label="Search notifications" style="flex:1 1 200px">`)}
+  <div class="panel">${list.map((n) => `<div class="row" style="padding:9px 0;border-top:1px solid var(--line);align-items:flex-start;${n.read ? 'opacity:.7' : ''}"><span class="pill ${n.severity === 'action' ? 'act' : n.severity === 'success' ? 'ok' : n.severity === 'warning' ? 'bad' : 'info'}">${esc(titleCase(n.severity))}</span><div style="flex:1;min-width:0"><b class="small">${esc(n.title)}</b><div class="small muted">${esc(n.body)}</div>${(n.links || []).map((l) => `<a class="agency-link" href="${esc(l.url)}" target="_blank" rel="noopener noreferrer">${esc(l.label)} ↗ <span class="tiny muted">${esc(titleCase(l.status))}</span></a>`).join('')}</div><span class="tiny muted">${dt(n.at)}</span>${n.ref ? `<a class="btn sm" href="#${refHref(n.ref)}">Open</a>` : ''}</div>`).join('') || '<div class="empty">No notifications</div>'}</div>`;
 };
 ACT.readall = () => cmd('notification.read', { all: true }, 'All notifications marked read');
 
@@ -609,7 +709,7 @@ VIEWS.directory = async () => {
   const d = await api.q('directory');
   return `${head('Common data', 'The single source of reference data every participant reuses: organisations, vessels, trading parties and tariff. Captured once, used everywhere.')}
   ${tabs('dir', [['orgs', `Organisations (${d.orgs.length})`], ['ves', `Vessels (${d.vessels.length})`], ['par', `Trading parties (${d.parties.length})`], ['tar', 'Tariff']], 'orgs')}
-  ${pane('dir', 'orgs', 'orgs', `<div class="table-wrap"><table><tr><th>Organisation</th><th>Type</th><th>Detail</th><th>Contact</th></tr>${d.orgs.map((o) => `<tr><td>${esc(o.name)}</td><td>${esc(o.typeLabel)}</td><td class="small">${esc(o.category ? titleCase(o.category) : o.port ? PORTS[o.port].name : '')}</td><td class="small">${esc(o.email)}</td></tr>`).join('')}</table></div>`)}
+  ${pane('dir', 'orgs', 'orgs', `<div class="table-wrap"><table><tr><th>Organisation</th><th>Type</th><th>Detail</th><th>Contact</th></tr>${d.orgs.map((o) => `<tr><td><a href="#profile-${o.id}">${esc(o.name)}</a></td><td>${esc(o.typeLabel)}</td><td class="small">${esc(o.category ? titleCase(o.category) : o.port ? PORTS[o.port].name : '')}</td><td class="small">${esc(o.email)}</td></tr>`).join('')}</table></div>`)}
   ${pane('dir', 'ves', 'orgs', `<div class="table-wrap"><table><tr><th>Vessel</th><th>IMO</th><th>Flag</th><th>Type</th><th>Added</th></tr>${d.vessels.map((v) => `<tr><td>${esc(v.name)}</td><td class="mono">${esc(v.imo)}</td><td>${esc(v.flag)}</td><td>${esc(v.type)}</td><td class="small">${dt(v.addedAt)}</td></tr>`).join('')}</table></div>`)}
   ${pane('dir', 'par', 'orgs', `<div class="table-wrap"><table><tr><th>Party</th><th>TIN</th><th>Roles</th><th class="r">Times reused</th></tr>${d.parties.map((p) => `<tr><td>${esc(p.name)}</td><td class="mono small">${esc(p.tin || '–')}</td><td class="small">${p.kinds.map(esc).join(', ')}</td><td class="r">${p.uses}</td></tr>`).join('')}</table></div>`)}
   ${pane('dir', 'tar', 'orgs', `<div class="note small">Tariff extract for the showcase. Rates follow ECOWAS CET bands but are <span class="guess">GUESS</span> values; replace with the official tariff.</div><div class="table-wrap"><table><tr><th>HS</th><th>Description</th><th class="r">Duty</th><th>Permits</th><th class="r">Risk weight</th><th class="r">Ref. USD/kg</th></tr>${d.tariff.map((t) => `<tr><td class="mono">${esc(t.hs)}</td><td>${esc(t.desc)}</td><td class="r">${(t.duty * 100).toFixed(0)}%</td><td class="small">${t.permits.map((p) => titleCase(p)).join(', ') || '–'}</td><td class="r">${t.risk}</td><td class="r">${t.minUsdPerKg}</td></tr>`).join('')}</table></div>`)}`;
@@ -687,7 +787,7 @@ ACT.onboard = () => openModal({ title: 'Onboard an organisation', sub: 'Creates 
   submit: 'Onboard and invite', onSubmit: async (fd) => { const o = fd2o(fd); if (!o.category) delete o.category; if (!o.port) delete o.port; const r = await cmd('org.register', o, 'Organisation onboarded'); setTimeout(() => showLink(r.invite, o.adminEmail, 'invite'), 50); } });
 
 const pwHint = 'At least 12 characters. A short phrase of three or four unrelated words is strong and easy to remember.';
-const authShell = (inner) => `<div class="content" style="margin:0 auto;max-width:560px;padding-top:6vh"><div class="brand auth-brand" style="padding:0 0 16px">${LOGO}<div><b>${BRAND}</b><span>Port Community System</span></div></div>${inner}</div>`;
+const authShell = (inner) => authFrame(`<div class="stack auth-inner">${inner}</div>`);
 
 async function renderStepUp() {
   if (AUTH.stage === 'mfa') {

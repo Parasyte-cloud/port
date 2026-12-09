@@ -24,7 +24,12 @@ async function body(req) {
 const ledgerOf = (env) => env.LEDGER.get(env.LEDGER.idFromName('main'));
 const ip = (req) => req.headers.get('cf-connecting-ip') || 'local';
 const link = (env, req, kind, token) => `${cfg(env).appUrl || new URL(req.url).origin}/#${kind}/${token}`;
-const PUBLIC_POST = new Set(['/api/auth/login', '/api/auth/password/forgot', '/api/auth/link/inspect', '/api/auth/link/redeem', '/api/setup']);
+const PUBLIC_POST = new Set(['/api/auth/login', '/api/auth/password/forgot', '/api/auth/link/inspect', '/api/auth/link/redeem', '/api/setup', '/api/auth/signup/otp', '/api/auth/signup/verify', '/api/auth/signup']);
+// Organisation types that may apply online (government agencies and the Port Authority are onboarded).
+const SELF_SERVICE_TYPES = ['FORWARDER', 'IMPORTER', 'SHIPPING', 'TERMINAL', 'TRANSPORTER', 'BANK'];
+const DOC_MAX_BYTES = 1.2e6;
+const b64bytes = (b64) => { try { const bin = atob(String(b64 || '')); const u = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i); return u; } catch { return null; } };
+const bytesHex = async (u) => [...new Uint8Array(await crypto.subtle.digest('SHA-256', u))].map((b) => b.toString(16).padStart(2, '0')).join('');
 
 // Cross-site request guard for state-changing calls: same-origin browsers send Origin; partner API uses keys.
 function sameOrigin(req) {
@@ -58,11 +63,46 @@ async function route(req, env, ctx, url, p) {
   const L = ledgerOf(env); const c = cfg(env); const M = req.method;
 
   // ---------------- public
-  if (p === '/api/config') return json({ mode: 'server', demoMode: c.demoMode, demoPassword: c.demoMode ? DEMO_PASSWORD : null, inviteOnly: true, mfaOrgTypes: c.mfaOrgTypes, emailDelivery: c.emailDelivery, needsSetup: !c.demoMode && !(await env.DB.prepare('SELECT 1 FROM credentials WHERE demo = 0 LIMIT 1').first()) });
+  if (p === '/api/config') return json({ mode: 'server', demoMode: c.demoMode, demoPassword: c.demoMode ? DEMO_PASSWORD : null, inviteOnly: c.signup === 'off', signup: c.signup, otp: { email: c.emailDelivery === 'email' || c.demoMode, sms: c.smsDelivery === 'sms' || c.demoMode, simulated: { email: c.emailDelivery !== 'email', sms: c.smsDelivery !== 'sms' } }, mfaOrgTypes: c.mfaOrgTypes, emailDelivery: c.emailDelivery, needsSetup: !c.demoMode && !(await env.DB.prepare('SELECT 1 FROM credentials WHERE demo = 0 LIMIT 1').first()) });
   if (p === '/api/health') return json(await L.health());
   if (p === '/api/metrics') return new Response(await L.metricsText(), { headers: { 'content-type': 'text/plain', ...SEC_HEADERS } });
   if (p === '/api/track') { await A.rateLimit(env, `track:${ip(req)}`, 120, 60e3); return json(unwrap(await L.query(null, 'track', { ref: url.searchParams.get('ref') })) || { notFound: true }); }
   if (p === '/api/auth/register') fail('FORBIDDEN', 'Accounts are by invitation only. Ask the Port Authority to onboard your organisation.');
+
+  // ---------------- self-service sign-up: prove an e-mail or phone with a one-time code, then apply.
+  // The organisation is created PENDING; the Port Authority approves it before anyone can sign in.
+  if (p.startsWith('/api/auth/signup') && c.signup === 'off') fail('FORBIDDEN', 'Accounts are by invitation only. Ask the Port Authority to onboard your organisation.');
+  if (p === '/api/auth/signup/otp' && M === 'POST') {
+    const { channel, destination } = await body(req);
+    await A.rateLimit(env, `otp:${ip(req)}`, 10, 15 * 60e3);
+    await A.rateLimit(env, `otp-dest:${String(destination || '').toLowerCase().replace(/\s/g, '')}`, 4, 15 * 60e3);
+    return json(await A.otpStart(env, channel, destination));
+  }
+  if (p === '/api/auth/signup/verify' && M === 'POST') {
+    const { otpId, code } = await body(req);
+    await A.rateLimit(env, `otpv:${ip(req)}`, 30, 15 * 60e3);
+    const v = await A.otpVerify(env, otpId, code);
+    return json({ verified: true, channel: v.channel, destination: v.destination });
+  }
+  if (p === '/api/auth/signup' && M === 'POST') {
+    const b = await body(req);
+    await A.rateLimit(env, `signup:${ip(req)}`, 10, 60 * 60e3);
+    if (!SELF_SERVICE_TYPES.includes(b.type)) fail('FORBIDDEN', 'Government agencies and the Port Authority are onboarded by the Port Authority. Choose clearing agent or client.');
+    const adminEmail = String(b.adminEmail || '').trim().toLowerCase();
+    A.checkPassword(b.password, { email: adminEmail, name: b.adminName || '' });
+    const otp = await env.DB.prepare('SELECT channel, destination, verified_at, used_at FROM otp_codes WHERE id = ?').bind(String(b.otpId || '')).first();
+    if (!otp || !otp.verified_at || otp.used_at || otp.verified_at < Date.now() - 30 * 60e3) fail('VALIDATION', 'Verify your e-mail or phone with a one-time code first.');
+    if (otp.channel === 'email' && otp.destination !== adminEmail) fail('VALIDATION', 'Use the e-mail address you verified as the administrator e-mail.');
+    const phone = otp.channel === 'sms' ? otp.destination : String(b.phone || '').trim();
+    const r = unwrap(await L.system(null, 'org.register', {
+      name: b.name, type: b.type, email: b.email || adminEmail, phone, tin: b.tin, rcNumber: b.rcNumber, address: b.address || '', port: b.type === 'TERMINAL' ? b.port || null : null,
+      licenceNo: b.type === 'FORWARDER' ? b.licenceNo || '' : '', contactVerified: { channel: otp.channel },
+      admin: { name: b.adminName, email: adminEmail, title: b.adminTitle || 'Administrator' },
+    }));
+    await A.otpConsume(env, b.otpId);
+    await A.setInitialPassword(env, await L.user(r.userId), b.password);
+    return json({ ok: true, status: r.status, orgId: r.orgId, message: 'Application received. The Port Authority verifies your CAC and TIN, usually within one working day. You can sign in as soon as it is approved.' }, 201);
+  }
 
   if (p === '/api/auth/login' && M === 'POST') {
     const { email, password } = await body(req);
@@ -200,6 +240,7 @@ async function route(req, env, ctx, url, p) {
     const { type, payload = {} } = await body(req);
     await A.rateLimit(env, `cmd:${user.id}`, 240, 60e3);
     let pl = { ...payload }; let extra = {};
+    if (type === 'document.attach') fail('FORBIDDEN', 'Documents are filed through the upload service, which records the file and its digest.');
     if (type === 'org.register') {
       if (!(user.orgType === 'NPA' && user.admin)) fail('FORBIDDEN', 'Organisations are onboarded by the Port Authority administrator (invite-only).');
       pl = { ...payload, admin: { name: payload.adminName, email: payload.adminEmail, title: payload.adminTitle || 'Administrator' } };
@@ -224,12 +265,33 @@ async function route(req, env, ctx, url, p) {
     if (!(user.orgType === 'NPA' && user.admin)) fail('FORBIDDEN', 'Only the Port Authority administrator can reset the showcase');
     const r = await L.reset();
     await A.dropOrphans(env, r.users);
+    await env.DB.prepare('DELETE FROM documents').run();
     return json({ ok: true });
   }
   if (p === '/api/dr/rebuild' && M === 'POST') { if (!['NPA', 'AUDIT'].includes(user.orgType)) fail('FORBIDDEN', 'Not permitted'); return json(await L.rebuild()); }
   if (p === '/api/export/audit.csv') { const r = unwrap(await L.exportAudit(user.id, Object.fromEntries(url.searchParams))); return new Response(r.csv, { headers: { 'content-type': 'text/csv; charset=utf-8', 'content-disposition': 'attachment; filename="pcs-audit.csv"', 'x-content-digest': r.digest, ...SEC_HEADERS } }); }
   if (p === '/api/export/report.csv') { await A.rateLimit(env, `export:${user.id}`, 30, 60e3); const r = unwrap(await L.exportReport(user.id, Object.fromEntries(url.searchParams), 'csv')); return new Response(r.csv, { headers: { 'content-type': 'text/csv; charset=utf-8', 'content-disposition': `attachment; filename="${r.filename}"`, 'x-content-digest': r.digest, ...SEC_HEADERS } }); }
   if (p === '/api/export/report-print' && M === 'POST') { await A.rateLimit(env, `export:${user.id}`, 30, 60e3); const b = await body(req); return json(unwrap(await L.exportReport(user.id, { id: b.id, from: b.from, to: b.to }, 'pdf'))); }
+  // Supporting documents: the file goes to D1, the ledger records its metadata and SHA-256 digest.
+  if (p === '/api/docs' && M === 'POST') {
+    await A.rateLimit(env, `docs:${user.id}`, 60, 60 * 60e3);
+    const b = await body(req);
+    const bytes = b64bytes(b.data); if (!bytes || !bytes.length) fail('VALIDATION', 'The file could not be read');
+    if (bytes.length > DOC_MAX_BYTES) fail('VALIDATION', 'Documents must be under 1.2 MB. Scanned pages are compressed automatically; for PDFs, save a smaller copy.');
+    const digest = await bytesHex(bytes); const id = `D${randomToken(12)}`;
+    await env.DB.prepare('INSERT INTO documents (id, bl_id, org_id, mime, size, digest, data, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)').bind(id, String(b.blId || ''), user.orgId, String(b.mime || ''), bytes.length, digest, String(b.data), Date.now()).run();
+    const r = await L.command(user.id, 'document.attach', { blId: b.blId, kind: b.kind, name: b.name, mime: b.mime, size: bytes.length, pages: b.pages, source: b.source, digest, storeRef: id });
+    if (r.error) await env.DB.prepare('DELETE FROM documents WHERE id = ?').bind(id).run();
+    return json({ ok: true, result: { ...unwrap(r), digest } });
+  }
+  if (p.startsWith('/api/docs/') && M === 'GET') {
+    const ref = p.slice('/api/docs/'.length);
+    const row = await env.DB.prepare('SELECT bl_id, mime, data, digest FROM documents WHERE id = ?').bind(ref).first();
+    if (!row) fail('NOT_FOUND', 'Document not found');
+    const ship = unwrap(await L.query(user.id, 'shipment', { id: row.bl_id }));
+    if (!ship || !ship.documents.docs.some((d) => d.storeRef === ref)) fail('NOT_FOUND', 'Document not found');
+    return json({ mime: row.mime, data: row.data, digest: row.digest });
+  }
   if (p === '/api/q/integration') return json(await withDeliveryStatus(env, unwrap(await L.query(user.id, 'integration', {}))));
   if (p.startsWith('/api/q/')) return json(unwrap(await L.query(user.id, p.slice(7), Object.fromEntries(url.searchParams))));
   fail('NOT_FOUND', 'Not found');

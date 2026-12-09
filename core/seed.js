@@ -352,7 +352,7 @@ export function buildSeed(nowMs = Date.now()) {
     yield 70;
     attempt('declaration.lodge', 'swift.former@demo.pcs', { blId: Object.values(S().bls).at(-1).id, fobValueUsd: 1000, formMNo: 'MF20260001', cpc: '4000', originCountry: 'CN' });
     yield 30;
-    exportReport('npa.revenue@demo.pcs', 'revenue');
+    exportReport('npa.admin@demo.pcs', 'revenue'); // payments and charges are visible to administrators only
     yield 40;
     ex('org.suspend', 'npa.admin@demo.pcs', { orgId: O.lagoon, suspended: true, reason: 'Haulage operating licence expired; suspended until renewal is verified' });
     yield 20;
@@ -462,5 +462,13 @@ export function buildSeed(nowMs = Date.now()) {
     const r = job.gen.next();
     if (r.done) jobs.shift(); else job.wake = t + Math.max(0.05, r.value) * HOUR;
   }
+  // Clearing agent profiles (licence, specialisms, ports), filed last so earlier references stay stable.
+  const PROFILES = {
+    'forwarder@demo.pcs': { licenceNo: 'NCS/LIC/0187', licenceExpiry: '2027-06-30', specialisms: ['Food & beverages', 'Electronics', 'Pre-arrival lodgement'], ports: ['APAPA', 'TINCAN'], about: 'Licensed customs agent clearing consumer goods and electronics through Apapa and Tin Can since 2011.' },
+    'harbourline@demo.pcs': { licenceNo: 'NCS/LIC/0242', licenceExpiry: '2027-02-28', specialisms: ['Bulk food', 'Reefer cargo'], ports: ['APAPA'], about: 'Food and reefer specialists with an in-house NAFDAC desk.' },
+    'mainland@demo.pcs': { licenceNo: 'NCS/LIC/0319', licenceExpiry: '2027-01-31', specialisms: ['Dairy', 'Cold chain'], ports: ['APAPA', 'TINCAN'] },
+    'riversgateway@demo.pcs': { licenceNo: 'NCS/LIC/0406', licenceExpiry: '2026-12-31', specialisms: ['Vehicles', 'Oil & gas equipment'], ports: ['ONNE'] },
+  };
+  for (const [who, prof] of Object.entries(PROFILES)) if (U[who]) { t += 60e3; try { ex('org.profile.update', who, prof); } catch {} }
   return { log: E.log.slice(), users: U, orgs: O, pendingOrgId: pending.orgId, engine: E };
 }

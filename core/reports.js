@@ -21,7 +21,7 @@ export const REPORTS = [
   { id: 'dwell', group: 'Operations', title: 'Container dwell, storage and overstay exposure', refs: ['FLW-06', 'FLW-10', 'SYN-5'], access: 'all', purpose: 'How long each container stayed in the port, days beyond the free period, storage billed and unbilled exposure for boxes still in the yard.' },
   { id: 'vessels', group: 'Operations', title: 'Vessel calls and berth performance', refs: ['FLW-02', 'FLW-04', 'FLW-06'], access: 'all', purpose: 'Arrival punctuality, time alongside, cargo volume and discharge progress for each vessel call.' },
   { id: 'sla', group: 'Compliance', title: 'Service-level compliance', refs: ['FLW-04', 'SYN-8'], access: 'all', purpose: 'Every service request (berth, permit, delivery order, exam positioning, trucks) against its SLA clock, by deciding organisation.' },
-  { id: 'revenue', group: 'Finance', title: 'Charges, collection and settlement reconciliation', refs: ['FLW-07', 'SYN-10'], access: 'all', purpose: 'Every invoice from issue to bank settlement, with ageing of unpaid items and a payment-to-invoice reconciliation check.' },
+  { id: 'revenue', group: 'Finance', title: 'Charges, collection and settlement reconciliation', refs: ['FLW-07', 'SYN-10'], access: 'finance', purpose: 'Every invoice from issue to bank settlement, with ageing of unpaid items and a payment-to-invoice reconciliation check.' },
   { id: 'exceptions', group: 'Compliance', title: 'Exception register', refs: ['SYN-18', 'SYN-19'], access: 'all', purpose: 'One list of everything that went off the happy path: SLA breaches, queries, discrepancies, refusals, declines, overdue charges, overstays.' },
   { id: 'controls', group: 'Audit', title: 'Automated control tests', refs: ['SYN-17', 'SYN-18', 'SYN-19'], access: 'oversight', purpose: 'Continuous tests of the platform’s key controls over the full population of records, with every exception listed.' },
   { id: 'users', group: 'Audit', title: 'User access review', refs: ['SYN-12', 'SYN-17'], access: 'admins', purpose: 'Every account with its role, status, sign-in history, activity, privileged actions and refused attempts.' },
@@ -81,7 +81,7 @@ export function makeReports(E, h) {
   const S = () => E.state;
   const { orgName, visibleBls, canSeeBl, sees } = h;
   const oversight = (a) => a && ['NPA', 'AUDIT'].includes(a.orgType);
-  const canRun = (a, def) => def.access === 'all' || (def.access === 'oversight' && oversight(a)) || (def.access === 'admins' && (oversight(a) || a.admin));
+  const canRun = (a, def) => def.access === 'all' || (def.access === 'finance' && a.admin) || (def.access === 'oversight' && oversight(a)) || (def.access === 'admins' && (oversight(a) || a.admin));
   const inRange = (t, p) => {
     if (t == null) return !p.from && !p.to;
     if (p.from && t < Date.parse(p.from + 'T00:00:00Z')) return false;
@@ -442,7 +442,7 @@ export function makeReports(E, h) {
 
   function run(a, id, p = {}) {
     const def = REPORTS.find((r) => r.id === id); if (!def) throw Object.assign(new Error('Unknown report'), { code: 'NOT_FOUND' });
-    if (!canRun(a, def)) throw Object.assign(new Error('This report is for the Port Authority and Audit'), { code: 'FORBIDDEN' });
+    if (!canRun(a, def)) throw Object.assign(new Error(def.access === 'finance' ? 'Payments and charges are visible to administrators only' : 'This report is for the Port Authority and Audit'), { code: 'FORBIDDEN' });
     const params = { from: p.from || null, to: p.to || null, deep: p.deep === true || p.deep === '1' || p.deep === 'true' };
     const out = R_[id](a, params);
     const rows = out.rows.map(({ _ref, _at, _n, ...r }) => r);
