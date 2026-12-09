@@ -19,7 +19,7 @@ function emptyState() {
     seq: 0, seed: '', lastAt: 0, clockOffset: 0, settings: { ...R.DEFAULT_SETTINGS }, counters: {},
     orgs: {}, users: {}, vessels: {}, voyages: {}, manifests: {}, bls: {}, containers: {},
     declarations: {}, services: {}, invoices: {}, payments: {}, releaseOrders: {}, gatePasses: {},
-    fx: null, parties: {}, importerHistory: {}, reads: {}, apiKeys: {}, loginFails: {},
+    fx: null, parties: {}, importerHistory: {}, reads: {}, apiKeys: {}, loginFails: {}, documents: {},
     audit: [], lastHash: 'GENESIS', notifications: [], outbox: [],
   };
 }
@@ -343,6 +343,8 @@ export function createEngine() {
         id: nextId('ORG', 4), name: p.name.trim(), type: p.type, email: p.email, phone: p.phone || '', address: p.address || '',
         tin: p.tin, rcNumber: p.rcNumber.toUpperCase(), category: p.category || null, port: p.port || null,
         status: first || byNpa ? 'ACTIVE' : 'PENDING', registeredAt: ctx.at, approvedAt: first || byNpa ? ctx.at : null, webhookUrl: p.webhookUrl || null,
+        ...(p.contactVerified ? { contactVerified: { channel: p.contactVerified.channel, at: ctx.at } } : {}),
+        ...(p.licenceNo ? { profile: { licenceNo: String(p.licenceNo).trim().toUpperCase() } } : {}),
       };
       S.orgs[org.id] = org;
       const user = { id: nextId('USR', 4), orgId: org.id, name: p.admin.name, email: p.admin.email.trim().toLowerCase(), title: p.admin.title || 'Administrator', admin: true, active: true, ...(p.admin.passwordHash ? { passwordHash: p.admin.passwordHash, salt: p.admin.salt } : {}), createdAt: ctx.at };
@@ -896,6 +898,42 @@ export function createEngine() {
       afterChange(ctx, bl);
     },
 
+    // Supporting documents (Form M, PAAR, invoices, permits...). The file itself is kept outside the ledger
+    // (D1 on the server, this browser in the showcase); the ledger records what it is, who filed it and its
+    // SHA-256 digest, so the audit trail proves which exact file was presented.
+    'document.attach'(ctx, p) {
+      req(p, ['blId', 'kind', 'name', 'digest', 'storeRef']);
+      const bl = S.bls[p.blId];
+      assertBlAccess(ctx.actor, bl, (a, b) => isCargoInterest(a, b) || ['CUSTOMS', 'NPA'].includes(a.orgType) || (a.orgType === 'SHIPPING' && voyageOf(b).shippingOrgId === a.orgId) || (a.orgType === 'OGA' && b.serviceIds.some((s) => S.services[s].deciderOrgId === a.orgId)));
+      const t = R.DOC_TYPES[p.kind]; if (!t) fail('VALIDATION', 'Unknown document type');
+      if (!/^[0-9a-f]{64}$/.test(p.digest)) fail('VALIDATION', 'Document digest must be a SHA-256 hex string');
+      if (!/^(image\/(jpeg|png|webp)|application\/pdf)$/.test(p.mime || '')) fail('VALIDATION', 'Upload a photo (JPEG, PNG, WebP) or a PDF');
+      if (!(p.size > 0 && p.size <= 1.5e6)) fail('VALIDATION', 'Documents must be under 1.5 MB');
+      S.documents = S.documents || {};
+      const doc = { id: nextId('DOC'), blId: bl.id, kind: p.kind, name: String(p.name).slice(0, 120), mime: p.mime, size: p.size, pages: Math.max(1, Math.min(50, Number(p.pages) || 1)), source: ['camera', 'scan', 'file'].includes(p.source) ? p.source : 'file', digest: p.digest, storeRef: String(p.storeRef), orgId: ctx.actor.orgId, by: ctx.actor.userId, at: ctx.at };
+      S.documents[doc.id] = doc;
+      ctx.audit('document.attached', { type: 'document', id: doc.id }, `${t.label} filed for B/L ${bl.blNo} (${doc.source === 'scan' ? 'scanned' : doc.source === 'camera' ? 'photographed' : 'uploaded'}, ${Math.round(doc.size / 1024)} KB, SHA-256 ${doc.digest.slice(0, 12)}…)`, { trace: blTrace(bl) });
+      const others = [bl.forwarderOrgId, bl.consigneeOrgId].filter((o) => o && o !== ctx.actor.orgId);
+      if (others.length) ctx.notify(others, `${t.label} filed for ${bl.blNo}`, `${ctx.actor.orgName} filed ${doc.name}.`, { type: 'bl', id: bl.id }, 'info');
+      ctx.result = { documentId: doc.id };
+    },
+
+    // Organisation profile (clearing agents show licence, specialisms and ports on their public profile).
+    'org.profile.update'(ctx, p) {
+      const org = S.orgs[ctx.actor.orgId];
+      const prof = { ...(org.profile || {}) };
+      const text = (k, max = 200) => { if (p[k] !== undefined) prof[k] = String(p[k] || '').trim().slice(0, max); };
+      ['licenceNo', 'licenceExpiry', 'contactName', 'website'].forEach((k) => text(k, 80)); text('about', 600);
+      if (prof.licenceNo) prof.licenceNo = prof.licenceNo.toUpperCase();
+      if (prof.licenceExpiry && Number.isNaN(Date.parse(prof.licenceExpiry))) fail('VALIDATION', 'Licence expiry must be a date');
+      if (p.specialisms !== undefined) prof.specialisms = (Array.isArray(p.specialisms) ? p.specialisms : String(p.specialisms).split(',')).map((x) => String(x).trim()).filter(Boolean).slice(0, 12);
+      if (p.ports !== undefined) prof.ports = (Array.isArray(p.ports) ? p.ports : [p.ports]).filter((x) => R.PORTS[x]);
+      if (p.phone !== undefined) org.phone = String(p.phone).trim().slice(0, 30);
+      if (p.address !== undefined) org.address = String(p.address).trim().slice(0, 200);
+      org.profile = prof;
+      ctx.audit('org.profile.updated', { type: 'org', id: org.id }, `${org.name} updated its organisation profile`);
+    },
+
     'notification.read'(ctx, p) {
       const set = new Set(S.reads[ctx.actor.userId] || []);
       const mine = S.notifications.filter((n) => n.orgId === ctx.actor.orgId);
@@ -966,7 +1004,7 @@ export function createEngine() {
   // hanging off a shipment). After it commits, each audited record gets a field-level diff, or a
   // "created" snapshot if the command minted it. Computed identically on live execution and on replay,
   // so the sealed hashes reproduce exactly.
-  const ENTITY_COLL = { bl: 'bls', declaration: 'declarations', invoice: 'invoices', payment: 'payments', service: 'services', voyage: 'voyages', org: 'orgs', user: 'users', vessel: 'vessels', release: 'releaseOrders', gatepass: 'gatePasses', manifest: 'manifests' };
+  const ENTITY_COLL = { bl: 'bls', declaration: 'declarations', invoice: 'invoices', payment: 'payments', service: 'services', voyage: 'voyages', org: 'orgs', user: 'users', vessel: 'vessels', release: 'releaseOrders', gatepass: 'gatePasses', manifest: 'manifests', document: 'documents' };
   const REDACT = new Set(['passwordHash', 'salt', 'keyHash']);
   function entityOf(type, id) {
     if (type === 'system') return id === 'settings' ? S.settings : id === 'fx' ? S.fx : id === 'clock' ? { clockOffsetHours: S.clockOffset / HOUR } : null;

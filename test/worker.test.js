@@ -1,6 +1,6 @@
 // Acceptance test for the shared server (Cloudflare Worker + Durable Object + D1, run locally by wrangler).
 // Two people on two devices complete steps 1 to 12 on one shipment, with live hand-over between them,
-// using invite-only accounts and 2-step verification. Also probes the sign-in controls an auditor would.
+// using invited accounts and 2-step verification, plus self-service sign-up with a one-time code. Also probes the sign-in controls an auditor would.
 // Run: npm run test:worker   (starts `wrangler dev` twice: demo mode on, and demo mode off)
 import test, { before, after } from 'node:test';
 import assert from 'node:assert/strict';
@@ -236,6 +236,63 @@ test('sign-in controls: invite-only, lockout, CSRF, reserved commands, reset lin
   assert.equal((await Y.call('POST', '/api/auth/password/change', { current: 'demo1234', next: STRONG })).status, 403);
 });
 
+test('self-service sign-up: one-time code, Port Authority approval, documents, admin-only payments', { timeout: 60000 }, async () => {
+  const V = device(base, '10.0.2.1');
+  const cfg = await V.ok('GET', '/api/config');
+  assert.equal(cfg.signup, 'approval'); assert.equal(cfg.inviteOnly, false);
+  // Government agencies cannot sign themselves up; bad e-mail refused.
+  assert.equal((await V.call('POST', '/api/auth/signup/otp', { channel: 'email', destination: 'not-an-email' })).status, 422);
+  // E-mail code (no provider in the test: demo mode shows it), wrong code counted, right code verifies.
+  const otp = await V.ok('POST', '/api/auth/signup/otp', { channel: 'email', destination: 'Ada@HarbourClear.ng' });
+  assert.match(otp.demoCode, /^\d{6}$/); assert.equal(otp.sent, false);
+  const wrong = otp.demoCode === '000000' ? '111111' : '000000';
+  assert.equal((await V.call('POST', '/api/auth/signup/verify', { otpId: otp.otpId, code: wrong })).status, 400);
+  const app = { type: 'FORWARDER', name: 'Harbour Clear Agencies', tin: '45678912-0001', rcNumber: 'RC 734512', licenceNo: 'NCS/LIC/0451', adminName: 'Ada Nwosu', adminEmail: 'ada@harbourclear.ng', password: STRONG, otpId: otp.otpId };
+  assert.equal((await V.call('POST', '/api/auth/signup', app)).status, 422, 'cannot apply before verifying');
+  await V.ok('POST', '/api/auth/signup/verify', { otpId: otp.otpId, code: otp.demoCode });
+  assert.equal((await V.call('POST', '/api/auth/signup', { ...app, type: 'CUSTOMS' })).status, 403, 'agencies are onboarded, not self-registered');
+  assert.equal((await V.call('POST', '/api/auth/signup', { ...app, adminEmail: 'someone.else@harbourclear.ng' })).status, 422, 'admin e-mail must be the verified one');
+  const res = await V.ok('POST', '/api/auth/signup', app);
+  assert.equal(res.status, 'PENDING');
+  assert.equal((await V.call('POST', '/api/auth/signup', app)).status, 422, 'a code is spent once');
+  // Pending organisations cannot sign in until the Port Authority approves.
+  const pend = await V.call('POST', '/api/auth/login', { email: 'ada@harbourclear.ng', password: STRONG });
+  assert.equal(pend.status, 403); assert.equal(pend.data.code, 'PENDING');
+  const N = device(base, '10.0.2.2'); await N.login('npa.admin@demo.pcs');
+  const ctl = await N.q('control');
+  assert.ok(ctl.registrations.some((r) => r.id === res.orgId && r.verified === 'email'));
+  assert.ok(ctl.blocked.length >= 0 && Array.isArray(ctl.queries) && ctl.finance, 'Port Authority admin sees the control tower with payments');
+  await N.cmd('org.approve', { orgId: res.orgId, decision: 'approve' });
+  await V.login('ada@harbourclear.ng', STRONG);
+  const prof = await V.q('profile');
+  assert.equal(prof.org.profile.licenceNo, 'NCS/LIC/0451'); assert.equal(prof.org.verified.channel, 'email');
+
+  // Documents: a forwarder files a Form M photo; the ledger keeps its SHA-256, the file comes back intact.
+  const F = device(base, '10.0.2.3'); await F.login('forwarder@demo.pcs');
+  const miss = await F.q('missing'); assert.ok(miss.rows.length > 0, 'client side sees what is missing');
+  const blId = miss.rows[0].id;
+  const data = Buffer.from('fake-jpeg-bytes-for-test').toString('base64');
+  assert.equal((await F.call('POST', '/api/cmd', { type: 'document.attach', payload: { blId, kind: 'FORM_M', name: 'x', digest: '0'.repeat(64), storeRef: 'x', mime: 'image/jpeg', size: 10 } })).status, 403, 'documents only through the upload service');
+  const up = await F.ok('POST', '/api/docs', { blId, kind: 'FORM_M', name: 'Form M MF2026', mime: 'image/jpeg', data, source: 'camera' });
+  const ship = await F.q('shipment', { id: blId });
+  const doc = ship.documents.docs.find((d) => d.id === up.result.documentId);
+  assert.equal(doc.digest, up.result.digest);
+  const got = await F.ok('GET', `/api/docs/${doc.storeRef}`);
+  assert.equal(got.data, data);
+  assert.equal((await V.call('GET', `/api/docs/${doc.storeRef}`)).status, 404, 'other organisations cannot read the file');
+  // Payments: administrators only.
+  const staff = device(base, '10.0.2.4'); await staff.login('npa.marine@demo.pcs');
+  assert.equal((await staff.call('GET', '/api/q/payments')).status, 403);
+  const sh = await staff.q('shipment', { id: blId }); assert.equal(sh.financeVisible, false); assert.ok(sh.invoices.every((i) => i.total === null));
+  // Notices about a requested NAFDAC permit link to NAFDAC.
+  const notes = await F.q('notifications');
+  assert.ok(notes.some((n) => (n.links || []).some((l) => /nafdac/.test(l.url))), 'NAFDAC link on permit notices');
+  // Date search.
+  const all = await F.q('shipments'); const day = new Date(all[0].updatedAt).toISOString().slice(0, 10);
+  const dated = await F.q('shipments', { from: day, to: day });
+  assert.ok(dated.length >= 1 && dated.length <= all.length);
+});
+
 test('demo mode off: demo password hidden and refused; first administrator via setup link', { timeout: 120000 }, async () => {
   const prod = await startServer(8792, { DEMO_MODE: 'off', SEED: 'empty', SETUP_TOKEN: 'setup-token-abcdef-123456' });
   const P = device(prod, '10.0.2.1');
@@ -248,4 +305,5 @@ test('demo mode off: demo password hidden and refused; first administrator via s
   assert.equal(r.stage, 'mfa_setup', 'Port Authority accounts must use 2-step verification');
   assert.equal((await P.call('POST', '/api/setup', { setupToken: 'setup-token-abcdef-123456', adminEmail: 'ada@port.test' })).status, 409, 'setup runs once');
   assert.equal((await P.call('POST', '/api/reset', {})).status, 401);
+  assert.equal((await P.call('POST', '/api/auth/signup/otp', { channel: 'email', destination: 'x@y.ng' })).status, 503, 'no e-mail provider and no demo mode: codes cannot be sent');
 });

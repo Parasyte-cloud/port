@@ -14,7 +14,49 @@ export function makeQueries(E) {
   const sees = {
     risk: (a) => a && ['CUSTOMS', 'AUDIT'].includes(a.orgType),
     all: (a) => a && ['NPA', 'CUSTOMS', 'AUDIT'].includes(a.orgType),
+    // Payments and money: organisation administrators only (the Port Authority administrator sees the whole port).
+    finance: (a) => !!(a && a.admin),
   };
+  const noFinance = () => { throw Object.assign(new Error('Payments and charges are visible to administrators only'), { code: 'FORBIDDEN' }); };
+  const DAYMS = 24 * HOUR;
+  // Date-range filter on yyyy-mm-dd strings (inclusive), shared by every list that can be searched by date.
+  const inDates = (t, p) => {
+    if (!p.from && !p.to) return true; if (t == null) return false;
+    if (p.from && t < Date.parse(p.from + 'T00:00:00Z')) return false;
+    if (p.to && t >= Date.parse(p.to + 'T00:00:00Z') + DAYMS) return false;
+    return true;
+  };
+
+  // Required supporting documents for a B/L and which are on file. After Customs release the documentary
+  // review is complete, so nothing more is chased.
+  function docCheck(bl) {
+    const docs = Object.values(S().documents || {}).filter((d) => d.blId === bl.id);
+    const decl = bl.declarationId && S().declarations[bl.declarationId];
+    const reviewed = !!(decl && decl.status === 'RELEASED') || !!bl.milestones.closed;
+    const needed = Object.entries(R.DOC_TYPES).filter(([, t]) => t.always || (t.permit && bl.permitsRequired.includes(t.permit)));
+    const items = needed.map(([kind, t]) => {
+      const on = docs.filter((d) => d.kind === kind);
+      const permitOk = t.permit && bl.permits[t.permit]?.status === 'APPROVED';
+      const ok = on.length > 0 || reviewed || permitOk;
+      return { kind, label: t.label, hint: t.hint, ok, how: on.length ? 'uploaded' : permitOk ? 'e-permit approved' : reviewed ? 'accepted by Customs' : null, permit: t.permit || null, agency: t.permit ? R.AGENCY_PORTALS[t.permit] : null, docs: on.map((d) => d.id) };
+    });
+    return { items, missing: items.filter((i) => !i.ok), docs: docs.map((d) => ({ ...d, kindLabel: R.DOC_TYPES[d.kind]?.label || d.kind, byOrg: orgName(d.orgId), byName: S().users[d.by]?.name || '' })) };
+  }
+
+  // Why a live shipment cannot be released yet, from the release checklist, with permit gaps called out.
+  function blockers(bl) {
+    if (bl.milestones.releaseOrdered || bl.milestones.closed) return [];
+    const ck = E.checklist(bl);
+    const decl = bl.declarationId && S().declarations[bl.declarationId];
+    const out = [];
+    const missingPermits = bl.permitsRequired.filter((c) => bl.permits[c]?.status !== 'APPROVED');
+    if (decl && missingPermits.length) { const reqd = missingPermits.filter((c) => bl.permits[c]?.status === 'REQUESTED'); const names = (l) => l.map((c) => R.AGENCY_PORTALS[c]?.short || c).join(', '); out.push({ kind: 'PERMIT', hard: true, label: reqd.length === missingPermits.length ? `Permit missing: ${names(reqd)} requested, awaiting approval` : `Permit missing: ${names(missingPermits.filter((c) => !reqd.includes(c)))} not yet requested${reqd.length ? `; ${names(reqd)} awaiting approval` : ''}`, cats: missingPermits, requested: reqd }); }
+    if (decl && decl.status === 'QUERIED') out.push({ kind: 'QUERY', hard: true, label: 'Customs query awaiting the agent’s answer' });
+    const docs = docCheck(bl).missing;
+    if (decl && docs.length) out.push({ kind: 'DOCS', hard: true, label: `${docs.length} document(s) missing: ${docs.map((d) => d.label.replace(/ \(.*\)/, '')).join(', ')}` });
+    for (const i of ck.items) if (!i.ok && !['permits', 'customs'].includes(i.key) && decl) out.push({ kind: i.key.toUpperCase(), hard: false, label: `Waiting: ${i.label.toLowerCase()}`, detail: i.detail });
+    return out;
+  }
 
   function canSeeBl(a, bl) {
     if (!a) return false;
@@ -43,8 +85,9 @@ export function makeQueries(E) {
       consignee: bl.consigneeName, forwarder: orgName(bl.forwarderOrgId), description: bl.description, hsCode: bl.hsCode,
       containers: bl.containerIds.length, teu: bl.containerIds.reduce((x, c) => x + R.teu(S().containers[c].size), 0),
       lane: d ? d.lane : null, declarationNo: d ? d.no : null,
-      unpaid: invs.filter((i) => i.status === 'UNPAID' && (sees.all(a) || i.payerOrgId === a.orgId || i.beneficiaryOrgId === a.orgId)).reduce((x, i) => x + i.total, 0),
+      unpaid: !sees.finance(a) ? null : invs.filter((i) => i.status === 'UNPAID' && (sees.all(a) || i.payerOrgId === a.orgId || i.beneficiaryOrgId === a.orgId)).reduce((x, i) => x + i.total, 0),
       updatedAt: Math.max(...ms), eta: v.eta, manifestedAt: bl.milestones.manifested,
+      missingDocs: docCheck(bl).missing.length, permitMissing: !!(d && bl.permitsRequired.some((c) => bl.permits[c]?.status !== 'APPROVED')),
     };
   }
 
@@ -107,6 +150,39 @@ export function makeQueries(E) {
     return items;
   }
 
+  // Agency portal links for notices about permits (e.g. a requested NAFDAC permit links to NAFDAC).
+  function noticeLinks(n) {
+    if (!n.ref || n.ref.type !== 'bl') return [];
+    const bl = S().bls[n.ref.id]; if (!bl) return [];
+    const text = `${n.title} ${n.body}`;
+    if (!/permit|nafdac|soncap|son\b|port health|food|standards|health/i.test(text)) return [];
+    return bl.permitsRequired.filter((c) => R.AGENCY_PORTALS[c]).map((c) => ({ label: `Open ${R.AGENCY_PORTALS[c].short} portal`, url: R.AGENCY_PORTALS[c].url, status: bl.permits[c]?.status || 'NOT_REQUESTED' }));
+  }
+  const isCargo = (a, bl) => bl.forwarderOrgId === a.orgId || bl.consigneeOrgId === a.orgId;
+  // Time-to-act level for an item with an SLA due time.
+  const level = (due, now) => (!due ? 'normal' : now > due ? 'overdue' : due - now < 6 * HOUR ? 'due-soon' : 'on-track');
+
+  function agentStats(orgId) {
+    const bls = Object.values(S().bls).filter((b) => b.forwarderOrgId === orgId);
+    const decls = bls.map((b) => b.declarationId && S().declarations[b.declarationId]).filter(Boolean);
+    const released = decls.filter((d) => d.releasedAt);
+    const queried = decls.filter((d) => (d.queries || []).length);
+    const exams = decls.filter((d) => d.exam);
+    const discrepant = exams.filter((d) => d.exam.finding === 'DISCREPANCY');
+    const docs = Object.values(S().documents || {}).filter((d) => d.orgId === orgId);
+    const live = bls.filter((b) => !b.milestones.closed);
+    return {
+      shipments: bls.length, active: live.length, closed: bls.length - live.length, declarations: decls.length,
+      avgClearanceHours: avg(released.map((d) => (d.releasedAt - d.lodgedAt) / HOUR)),
+      queryRatePct: decls.length ? Math.round((queried.length / decls.length) * 100) : null,
+      greenLanePct: decls.length ? Math.round((decls.filter((d) => d.lane === 'GREEN').length / decls.length) * 100) : null,
+      exams: exams.length, discrepancies: discrepant.length,
+      documentsFiled: docs.length, missingDocs: live.reduce((x, b) => x + docCheck(b).missing.length, 0),
+      clients: [...new Set(bls.map((b) => b.consigneeName))].length,
+      ports: [...new Set(bls.map((b) => S().voyages[b.voyageId].port))],
+    };
+  }
+
   const Q = {
     session(a) {
       const unread = S().notifications.filter((n) => n.orgId === a.orgId && !(S().reads[a.userId] || []).includes(n.id)).length;
@@ -117,6 +193,7 @@ export function makeQueries(E) {
     shipments(a, p = {}) {
       let list = visibleBls(a).map((b) => blSummary(a, b));
       if (p.stage) list = list.filter((b) => b.stage === p.stage);
+      if (p.from || p.to) { const f = { eta: 'eta', manifested: 'manifestedAt' }[p.dateField] || 'updatedAt'; list = list.filter((b) => inDates(b[f], p)); }
       if (p.q) { const q = p.q.toLowerCase(); list = list.filter((b) => [b.blNo, b.consignee, b.description, b.vessel, b.declarationNo].join(' ').toLowerCase().includes(q) || S().bls[b.id].containerIds.some((c) => S().containers[c].no.toLowerCase().includes(q))); }
       return list.sort((x, y) => y.updatedAt - x.updatedAt);
     },
@@ -133,8 +210,12 @@ export function makeQueries(E) {
         containers: bl.containerIds.map((c) => { const x = S().containers[c]; const gp = x.gatePassId && S().gatePasses[x.gatePassId]; return { ...x, gatePass: gp ? { token: (sees.all(a) || a.orgType !== 'BANK') ? gp.token : '••••', status: gp.status, expiresAt: gp.expiresAt, truck: gp.truck, usedAt: gp.usedAt } : null }; }),
         declaration: d,
         services: bl.serviceIds.map((s) => ({ ...S().services[s], label: R.SERVICE_TYPES[S().services[s].type].label, requester: orgName(S().services[s].requesterOrgId), decider: orgName(S().services[s].deciderOrgId) })),
-        invoices: bl.invoiceIds.map((i) => S().invoices[i]).filter(showMoney).map((i) => ({ ...i, label: typeLabel(i.type), beneficiary: orgName(i.beneficiaryOrgId), payer: orgName(i.payerOrgId) })),
-        checklist: E.checklist(bl),
+        invoices: bl.invoiceIds.map((i) => S().invoices[i]).filter(showMoney).map((i) => ({ ...i, label: typeLabel(i.type), beneficiary: orgName(i.beneficiaryOrgId), payer: orgName(i.payerOrgId) }))
+          .map((i) => (sees.finance(a) ? i : { ...i, total: null, lines: i.lines.map((l) => ({ desc: l.desc })), hidden: true })),
+        financeVisible: sees.finance(a),
+        checklist: sees.finance(a) ? E.checklist(bl) : (() => { const c = E.checklist(bl); return { ...c, items: c.items.map((i) => (i.key === 'paid' ? { ...i, detail: String(i.detail || '').replace(/\s*\(NGN[^)]*\)/, '') } : i)) }; })(),
+        documents: docCheck(bl),
+        blockers: blockers(bl),
         releaseOrder: bl.releaseOrderId ? S().releaseOrders[bl.releaseOrderId] : null,
         timeline: timeline(a, `TRC-${bl.blNo}`),
         permits: Object.entries(bl.permits).map(([cat, p]) => ({ cat, ...p, agency: orgName(p.orgId) })),
@@ -158,6 +239,7 @@ export function makeQueries(E) {
     services(a, p = {}) {
       return Object.values(S().services).filter((s) => sees.all(a) || s.deciderOrgId === a.orgId || s.requesterOrgId === a.orgId)
         .filter((s) => !p.status || s.status === p.status)
+        .filter((s) => inDates(s.requestedAt, p))
         .map((s) => { const bl = s.blId && S().bls[s.blId]; const v = S().voyages[s.voyageId]; return { ...s, label: R.SERVICE_TYPES[s.type].label, subject: bl ? bl.blNo : `${v.vesselName} ${v.voyageNo}`, requester: orgName(s.requesterOrgId), decider: orgName(s.deciderOrgId), canDecide: s.deciderOrgId === a.orgId && s.status === 'PENDING', containers: bl ? bl.containerIds.map((c) => S().containers[c].no) : [], port: v?.port, berths: v ? R.PORTS[v.port].berths : [] }; })
         .sort((x, y) => (x.status === 'PENDING') - (y.status === 'PENDING') || y.requestedAt - x.requestedAt).reverse();
     },
@@ -165,12 +247,14 @@ export function makeQueries(E) {
       return Object.values(S().declarations).filter((d) => canSeeBl(a, S().bls[d.blId])).map((d) => ({ id: d.id, no: d.no, blId: d.blId, blNo: d.blNo, consignee: d.consignee, description: d.description, hsCode: d.hsCode, lane: d.lane, score: sees.risk(a) ? d.risk.score : null, status: d.status, lodgedAt: d.lodgedAt, releasedAt: d.releasedAt || null, preArrival: d.preArrival, total: d.valuation.lines.reduce((x, l) => x + l.amount, 0), declarant: orgName(d.lodgedBy) })).sort((x, y) => y.lodgedAt - x.lodgedAt);
     },
     invoices(a) {
+      if (!sees.finance(a)) noFinance();
       return Object.values(S().invoices).filter((i) => sees.all(a) || i.payerOrgId === a.orgId || i.beneficiaryOrgId === a.orgId || (i.paymentId && S().payments[i.paymentId].bankOrgId === a.orgId))
         .map((i) => ({ ...i, label: typeLabel(i.type), blNo: S().bls[i.blId].blNo, payer: orgName(i.payerOrgId), beneficiary: orgName(i.beneficiaryOrgId), canPay: i.payerOrgId === a.orgId && i.status === 'UNPAID' })).sort((x, y) => y.issuedAt - x.issuedAt);
     },
-    payments(a) {
+    payments(a, p = {}) {
+      if (!sees.finance(a)) noFinance();
       return Object.values(S().payments).filter((p) => sees.all(a) || p.payerOrgId === a.orgId || p.bankOrgId === a.orgId || p.invoiceIds.some((i) => S().invoices[i].beneficiaryOrgId === a.orgId))
-        .map((p) => ({ ...p, payer: orgName(p.payerOrgId), bank: orgName(p.bankOrgId), invoices: p.invoiceIds.map((i) => S().invoices[i].no), canReconcile: p.bankOrgId === a.orgId && p.status === 'SUCCESS' })).sort((x, y) => y.paidAt - x.paidAt);
+        .filter((x) => inDates(x.paidAt, p)).map((p) => ({ ...p, payer: orgName(p.payerOrgId), bank: orgName(p.bankOrgId), invoices: p.invoiceIds.map((i) => S().invoices[i].no), canReconcile: p.bankOrgId === a.orgId && p.status === 'SUCCESS' })).sort((x, y) => y.paidAt - x.paidAt);
     },
     yard(a, p = {}) {
       const terminals = Object.values(S().orgs).filter((o) => o.type === 'TERMINAL' && (sees.all(a) || o.id === a.orgId));
@@ -182,9 +266,13 @@ export function makeQueries(E) {
     berths(a) {
       return Object.entries(R.PORTS).map(([code, p]) => ({ code, name: p.name, berths: p.berths.map((b) => ({ berth: b, voyages: Object.values(S().voyages).filter((v) => v.berth === b).map((v) => ({ id: v.id, vessel: v.vesselName, voyageNo: v.voyageNo, eta: v.eta, etd: v.etd, ata: v.ata, atd: v.atd, status: v.status, mine: v.shippingOrgId === a.orgId })) })) }));
     },
-    notifications(a) {
+    notifications(a, p = {}) {
       const read = new Set(S().reads[a.userId] || []);
-      return S().notifications.filter((n) => n.orgId === a.orgId).slice(-200).reverse().map((n) => ({ ...n, read: read.has(n.id) }));
+      const dated = p.from || p.to;
+      let list = S().notifications.filter((n) => n.orgId === a.orgId);
+      list = dated ? list.filter((n) => inDates(n.at, p)) : list.slice(-200);
+      if (p.q) { const q = String(p.q).toLowerCase(); list = list.filter((n) => `${n.title} ${n.body}`.toLowerCase().includes(q)); }
+      return list.slice().reverse().slice(0, 500).map((n) => ({ ...n, read: read.has(n.id), links: noticeLinks(n) }));
     },
     // Audit trail with search, filters and facets. Non-regulators see entries made by their organisation
     // and entries on shipments they are party to; regulators and Audit see everything.
@@ -253,7 +341,8 @@ export function makeQueries(E) {
         scope: sees.all(a) ? 'All port community' : `Shipments visible to ${a.orgName}`,
         totals: { shipments: bls.length, active: bls.length - closed.length, closed: closed.length, teu: bls.reduce((x, b) => x + b.containerIds.reduce((y, c) => y + R.teu(st.containers[c].size), 0), 0) },
         avg: { dwellHours: avg(closed.map((b) => b.kpi.dwellHours)), clearanceHours: avg(decls.filter((d) => d.releasedAt).map((d) => (d.releasedAt - d.lodgedAt) / HOUR)), endToEndHours: avg(closed.map((b) => b.kpi.endToEndHours)), releaseToGateHours: avg(closed.map((b) => b.kpi.releaseToGateHours)) },
-        stageCounts, lanes, stageDur, revenue, outstanding, sla, days,
+        stageCounts, lanes, stageDur, sla, days,
+        ...(sees.finance(a) ? { revenue, outstanding } : { revenue: {}, outstanding: {}, financeHidden: true }),
         reusePct: reuseP + reuseE ? Math.round((reuseP / (reuseP + reuseE)) * 100) : null,
         preArrivalPct: decls.length ? Math.round((decls.filter((d) => d.preArrival).length / decls.length) * 100) : null,
         docs, paperlessPct: 100,
@@ -284,6 +373,69 @@ export function makeQueries(E) {
       return { outbox: S().outbox.filter((m) => sees.all(a) || m.orgId === a.orgId).slice(-100).reverse(), apiKey: S().apiKeys[a.orgId] ? { prefix: S().apiKeys[a.orgId].prefix, createdAt: S().apiKeys[a.orgId].createdAt } : null, commands: E.log.length };
     },
     settings(a) { return { settings: S().settings, defaults: R.DEFAULT_SETTINGS, fx: S().fx }; },
+    // Client side: every live shipment of mine with a missing document or permit, and what exactly is missing.
+    missing(a, p = {}) {
+      const now = E.now(Date.now());
+      const bls = visibleBls(a).filter((b) => !b.milestones.closed && (isCargo(a, b) || sees.all(a)));
+      const rows = bls.map((b) => {
+        const dc = docCheck(b); const bk = blockers(b);
+        return { ...blSummary(a, b), missing: dc.missing.map(({ kind, label, permit, agency }) => ({ kind, label, permit, agency })), blockers: bk, onFile: dc.docs.length };
+      }).filter((r) => r.missing.length || r.blockers.some((x) => x.kind === 'PERMIT'))
+        .filter((r) => inDates(r.manifestedAt, p))
+        .sort((x, y) => y.missing.length - x.missing.length || y.updatedAt - x.updatedAt);
+      return { rows, now, docTypes: R.DOC_TYPES };
+    },
+    // Port Authority control tower: every open query, every blocked shipment (permit gaps first), pending tasks
+    // by organisation and urgency, registrations to approve and, for administrators, money.
+    control(a, p = {}) {
+      if (!sees.all(a)) throw Object.assign(new Error('The control tower is for the Port Authority, Customs and Audit'), { code: 'FORBIDDEN' });
+      const st = S(); const now = E.now(Date.now());
+      const live = Object.values(st.bls).filter((b) => !b.milestones.closed);
+      const queries = Object.values(st.declarations).filter((d) => d.status === 'QUERIED').map((d) => {
+        const q = d.queries[d.queries.length - 1] || {}; const bl = st.bls[d.blId];
+        return { declarationNo: d.no, blId: d.blId, blNo: d.blNo, consignee: d.consignee, agent: orgName(bl.forwarderOrgId), question: q.question || '', at: q.at || d.lodgedAt, ageHours: Math.round(((now - (q.at || d.lodgedAt)) / HOUR) * 10) / 10, lane: d.lane };
+      }).filter((q) => inDates(q.at, p)).sort((x, y) => x.at - y.at);
+      const blocked = live.map((b) => ({ b, bk: blockers(b) })).filter((x) => x.bk.some((k) => k.hard)).map(({ b, bk }) => ({ ...blSummary(a, b), blockers: bk, permitMissing: bk.some((x) => x.kind === 'PERMIT'), permitCats: bk.find((x) => x.kind === 'PERMIT')?.cats || [], requested: bk.find((x) => x.kind === 'PERMIT')?.requested || [] }))
+        .filter((r) => inDates(r.manifestedAt, p))
+        .sort((x, y) => (y.permitMissing - x.permitMissing) || x.updatedAt - y.updatedAt);
+      const pending = Object.values(st.services).filter((s) => s.status === 'PENDING');
+      const byOrg = {};
+      for (const s of pending) {
+        const o = st.orgs[s.deciderOrgId]; const k = o.id;
+        const r = byOrg[k] || (byOrg[k] = { orgId: k, org: o.name, type: R.ORG_TYPES[o.type].short, total: 0, overdue: 0, dueSoon: 0, onTrack: 0, oldest: null });
+        r.total++; const l = level(s.slaDueAt, now); if (l === 'overdue') r.overdue++; else if (l === 'due-soon') r.dueSoon++; else r.onTrack++;
+        r.oldest = Math.min(r.oldest ?? s.requestedAt, s.requestedAt);
+      }
+      for (const q of queries) { const k = 'agent:' + q.agent; const r = byOrg[k] || (byOrg[k] = { orgId: null, org: q.agent || q.consignee, type: 'Agent (query reply)', total: 0, overdue: 0, dueSoon: 0, onTrack: 0, oldest: null }); r.total++; if (q.ageHours > 48) r.overdue++; else if (q.ageHours > 24) r.dueSoon++; else r.onTrack++; r.oldest = Math.min(r.oldest ?? q.at, q.at); }
+      const regs = Object.values(st.orgs).filter((o) => o.status === 'PENDING').map((o) => ({ id: o.id, name: o.name, type: R.ORG_TYPES[o.type].label, registeredAt: o.registeredAt, verified: o.contactVerified?.channel || null }));
+      let finance = null;
+      if (sees.finance(a)) {
+        const invs = Object.values(st.invoices).filter((i) => inDates(i.issuedAt, p)); const pays = Object.values(st.payments).filter((x) => inDates(x.paidAt, p));
+        const sum = (arr) => Math.round(arr.reduce((x, i) => x + i.total, 0));
+        const byBen = {}; invs.forEach((i) => { const k = R.ORG_TYPES[st.orgs[i.beneficiaryOrgId].type].short; const r = byBen[k] || (byBen[k] = { billed: 0, collected: 0 }); r.billed += i.total; if (i.status !== 'UNPAID') r.collected += i.total; });
+        finance = { billed: sum(invs), collected: sum(invs.filter((i) => i.status !== 'UNPAID')), outstanding: sum(invs.filter((i) => i.status === 'UNPAID')), settled: sum(pays.filter((x) => x.status === 'RECONCILED')), awaitingSettlement: sum(pays.filter((x) => x.status === 'SUCCESS')), declined: pays.filter((x) => x.status === 'DECLINED').length, payments: pays.length, byBeneficiary: Object.entries(byBen).map(([k, v]) => ({ beneficiary: k, billed: Math.round(v.billed), collected: Math.round(v.collected) })) };
+      }
+      return {
+        now, totals: { live: live.length, blocked: blocked.length, permitBlocked: blocked.filter((b) => b.permitMissing).length, queries: queries.length, pendingTasks: pending.length + queries.length, overdue: Object.values(byOrg).reduce((x, r) => x + r.overdue, 0), registrations: regs.length, docsMissing: live.filter((b) => docCheck(b).missing.length).length },
+        queries, blocked, levels: Object.values(byOrg).sort((x, y) => y.overdue - x.overdue || y.total - x.total), registrations: regs, finance,
+      };
+    },
+    // Public-facing organisation profile; clearing agents add licence and performance.
+    profile(a, p = {}) {
+      const o = S().orgs[p.orgId || a.orgId]; if (!o || (o.status !== 'ACTIVE' && o.id !== a.orgId && !sees.all(a))) return null;
+      const users = Object.values(S().users).filter((u) => u.orgId === o.id && u.active);
+      return {
+        org: { id: o.id, name: o.name, type: o.type, typeLabel: R.ORG_TYPES[o.type].label, email: o.email, phone: o.phone, address: o.address, tin: o.tin, rcNumber: o.rcNumber, port: o.port, category: o.category, status: o.status, registeredAt: o.registeredAt, approvedAt: o.approvedAt, verified: o.contactVerified || null, profile: o.profile || {} },
+        team: users.map((u) => ({ name: u.name, title: u.title, admin: u.admin })),
+        stats: o.type === 'FORWARDER' ? agentStats(o.id) : null,
+        editable: o.id === a.orgId && a.admin,
+        ports: R.PORTS,
+      };
+    },
+    agents(a) {
+      return Object.values(S().orgs).filter((o) => o.type === 'FORWARDER' && o.status === 'ACTIVE').map((o) => ({ id: o.id, name: o.name, licenceNo: o.profile?.licenceNo || null, ...agentStats(o.id) })).sort((x, y) => y.shipments - x.shipments);
+    },
+
   };
 
   function track(ref) {

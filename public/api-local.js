@@ -25,6 +25,7 @@ export function createLocalApi() {
   boot(false);
   const subs = new Set();
   E.onCommit((rec) => { persist(); setTimeout(() => subs.forEach((f) => f({ seq: rec.seq, type: rec.type })), 0); });
+  const otps = {};
   let uid = null; try { uid = sessionStorage.getItem('pcs.local.uid'); } catch {}
   const now = () => E.now(Date.now());
   const run = (type, userId, payload) => E.execute({ type, userId, at: now(), payload });
@@ -33,7 +34,7 @@ export function createLocalApi() {
 
   return {
     mode: 'local',
-    config: async () => ({ mode: 'local', demoMode: true, demoPassword: DEMO_PASSWORD, inviteOnly: false, mfaOrgTypes: [] }),
+    config: async () => ({ mode: 'local', demoMode: true, demoPassword: DEMO_PASSWORD, inviteOnly: false, signup: 'approval', otp: { email: true, sms: true, simulated: { email: true, sms: true } }, mfaOrgTypes: [] }),
     live() {},
     get signedIn() { return !!uid && !!E.state.users[uid]; },
     login: wrap((email, password) => {
@@ -43,13 +44,51 @@ export function createLocalApi() {
       const demoOk = u && !u.passwordHash && u.email.endsWith('@demo.pcs') && password === DEMO_PASSWORD;
       if (!u || !(demoOk || E.verifyPassword(u, password))) { run('auth.failed', null, { email }); throw Object.assign(new Error('Email or password is incorrect'), { code: 'AUTH' }); }
       if (!u.active) throw Object.assign(new Error('User is deactivated'), { code: 'FORBIDDEN' });
+      const st = E.state.orgs[u.orgId]?.status;
+      if (st === 'PENDING') throw Object.assign(new Error('Your organisation’s registration is awaiting Port Authority approval. You will be notified when it is approved.'), { code: 'PENDING' });
+      if (st === 'REJECTED') throw Object.assign(new Error('Your organisation’s registration was rejected.'), { code: 'FORBIDDEN' });
       run('auth.login', u.id, { userId: u.id, channel: 'web' }); uid = u.id; try { sessionStorage.setItem('pcs.local.uid', uid); } catch {}
       return { userId: u.id };
     }),
     logout() { uid = null; try { sessionStorage.removeItem('pcs.local.uid'); } catch {} },
+    // Sign-up with a one-time code. The showcase has no e-mail or SMS, so the code is shown on screen.
+    signupOtp: wrap((channel, destination) => {
+      const d = String(destination || '').trim();
+      if (channel === 'email' && !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(d)) throw Object.assign(new Error('Enter a valid e-mail address'), { code: 'VALIDATION' });
+      if (channel === 'sms' && !/^\+?\d[\d\s()-]{9,17}$/.test(d)) throw Object.assign(new Error('Enter a phone number such as 0803 123 4567 or +234 803 123 4567'), { code: 'VALIDATION' });
+      const otpId = rand(12); const code = String(parseInt(rand(3), 16) % 1e6).padStart(6, '0');
+      otps[otpId] = { channel, destination: channel === 'email' ? d.toLowerCase() : d.replace(/[\s()-]/g, ''), code, tries: 0, exp: Date.now() + 10 * 60e3 };
+      return { otpId, channel, destination: d, expiresAt: otps[otpId].exp, sent: false, demoCode: code };
+    }),
+    signupVerify: wrap((otpId, code) => {
+      const o = otps[otpId]; if (!o || o.exp < Date.now()) throw Object.assign(new Error('That code has expired. Request a new one.'), { code: 'OTP' });
+      if (o.tries >= 5) throw Object.assign(new Error('Too many wrong codes. Request a new one.'), { code: 'LOCKED' });
+      if (String(code || '').replace(/\D/g, '') !== o.code) { o.tries++; throw Object.assign(new Error(`That code is not right. ${5 - o.tries} tries left.`), { code: 'OTP' }); }
+      o.verified = true; return { verified: true, channel: o.channel, destination: o.destination };
+    }),
+    signup: wrap((b) => {
+      const o = otps[b.otpId]; if (!o || !o.verified || o.used) throw Object.assign(new Error('Verify your e-mail or phone with a one-time code first.'), { code: 'VALIDATION' });
+      if (o.channel === 'email' && o.destination !== String(b.adminEmail || '').trim().toLowerCase()) throw Object.assign(new Error('Use the e-mail address you verified as the administrator e-mail.'), { code: 'VALIDATION' });
+      if (!['FORWARDER', 'IMPORTER', 'SHIPPING', 'TERMINAL', 'TRANSPORTER', 'BANK'].includes(b.type)) throw Object.assign(new Error('Government agencies and the Port Authority are onboarded by the Port Authority.'), { code: 'FORBIDDEN' });
+      if (!b.password || b.password.length < 12) throw Object.assign(new Error('Password must be at least 12 characters'), { code: 'VALIDATION' });
+      const r = run('org.register', null, { name: b.name, type: b.type, email: b.email || b.adminEmail, phone: o.channel === 'sms' ? o.destination : b.phone || '', tin: b.tin, rcNumber: b.rcNumber, address: b.address || '', port: b.type === 'TERMINAL' ? b.port || null : null, licenceNo: b.type === 'FORWARDER' ? b.licenceNo || '' : '', contactVerified: { channel: o.channel }, admin: { name: b.adminName, email: b.adminEmail, title: b.adminTitle || 'Administrator', ...secret(b.password) } });
+      o.used = true;
+      return { ok: true, status: r.status, orgId: r.orgId, message: 'Application received. The Port Authority verifies your CAC and TIN, usually within one working day. You can sign in as soon as it is approved.' };
+    }),
+    // Documents: kept in this browser; the ledger records the metadata and SHA-256 digest.
+    uploadDoc: async (b) => {
+      const bin = atob(b.data); const bytes = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      if (bytes.length > 1.2e6) throw Object.assign(new Error('Documents must be under 1.2 MB'), { code: 'VALIDATION' });
+      const digest = [...new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))].map((x) => x.toString(16).padStart(2, '0')).join('');
+      const ref = `L${rand(8)}`;
+      try { localStorage.setItem(`pcs.doc.${ref}`, JSON.stringify({ mime: b.mime, data: b.data, digest })); } catch { throw Object.assign(new Error('This browser has no room left for more documents. Remove old showcase data with Reset in Configuration.'), { code: 'CAPACITY' }); }
+      try { return structuredClone({ ...run('document.attach', uid, { blId: b.blId, kind: b.kind, name: b.name, mime: b.mime, size: bytes.length, pages: b.pages, source: b.source, digest, storeRef: ref }), digest }); }
+      catch (e) { localStorage.removeItem(`pcs.doc.${ref}`); const err = new Error(e.message); err.code = e.code; throw err; }
+    },
+    getDoc: async (ref) => { const v = JSON.parse(localStorage.getItem(`pcs.doc.${ref}`) || 'null'); if (!v) throw Object.assign(new Error('This document was filed in another browser'), { code: 'NOT_FOUND' }); return v; },
     register: wrap((b) => run('org.register', null, { ...b, password: undefined, admin: { name: b.adminName, email: b.adminEmail, title: b.adminTitle, ...secret(b.password) } })),
     cmd: wrap((type, payload = {}) => {
-      if (/^(auth\.|system\.|security\.|report\.export$)/.test(type)) throw Object.assign(new Error('This action is reserved for the platform'), { code: 'FORBIDDEN' });
+      if (/^(auth\.|system\.|security\.|report\.export$|document\.attach$)/.test(type)) throw Object.assign(new Error('This action is reserved for the platform'), { code: 'FORBIDDEN' });
       let pl = payload, extra = {};
       if (type === 'user.create') { pl = { ...payload, ...secret(payload.password) }; delete pl.password; }
       if (type === 'org.register') { pl = { ...payload, admin: { name: payload.adminName, email: payload.adminEmail, ...secret(payload.password) } }; delete pl.password; }

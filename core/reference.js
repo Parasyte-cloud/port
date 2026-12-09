@@ -46,6 +46,8 @@ export const PERMISSIONS = {
   'settings.update':     ['NPA:admin'],
   'customs.fx.set':      ['CUSTOMS:admin'],
   'report.export':       ['*'],
+  'document.attach':     ['FORWARDER', 'IMPORTER', 'SHIPPING', 'OGA', 'CUSTOMS', 'NPA'],
+  'org.profile.update':  ['*:admin'],
 };
 
 // Which org type decides each service request type, and the SLA in hours (GUESS).
@@ -125,3 +127,33 @@ export function makeContainerNo(owner, serial) {
   return base + iso6346CheckDigit(base);
 }
 export const teu = (size) => (String(size) === '40' || String(size) === '45' ? 2 : 1);
+
+// Agencies whose own portals cargo interests deal with, by permit category. Shown as links wherever a
+// permit is required or requested, so the agent can go straight to the agency.
+export const AGENCY_PORTALS = {
+  FOOD:      { short: 'NAFDAC', name: 'National Agency for Food and Drug Administration and Control', url: 'https://nafdac.gov.ng', doc: 'NAFDAC permit or release certificate' },
+  STANDARDS: { short: 'SON', name: 'Standards Organisation of Nigeria', url: 'https://son.gov.ng', doc: 'SONCAP certificate' },
+  HEALTH:    { short: 'Port Health', name: 'Port Health Services', url: 'https://health.gov.ng', doc: 'Port Health clearance' },
+};
+
+// Supporting documents a cargo interest files for each bill of lading. `always` documents are needed for
+// every import; permit documents only when the cargo needs that agency's permit. A document counts as
+// on file once uploaded; after Customs release the documentary review is complete, so nothing is chased.
+export const DOC_TYPES = {
+  FORM_M:   { label: 'Form M', always: true, hint: 'Bank-validated Form M for the import' },
+  PAAR:     { label: 'Pre-Arrival Assessment Report (PAAR)', always: true, hint: 'Issued by Customs against the Form M before arrival' },
+  INVOICE:  { label: 'Commercial invoice', always: true, hint: 'Supplier’s final invoice' },
+  PACKING:  { label: 'Packing list', always: true, hint: 'Contents of each container' },
+  BL_COPY:  { label: 'Bill of lading copy', always: false, hint: 'Optional: the electronic B/L in the manifest already counts' },
+  PERMIT_FOOD:      { label: 'NAFDAC permit / release certificate', permit: 'FOOD', hint: 'Needed for food, drugs and regulated items' },
+  PERMIT_STANDARDS: { label: 'SONCAP certificate', permit: 'STANDARDS', hint: 'Needed for regulated manufactured goods' },
+  PERMIT_HEALTH:    { label: 'Port Health clearance', permit: 'HEALTH', hint: 'Needed when Port Health inspects the cargo' },
+  OTHER:    { label: 'Other supporting document', always: false, hint: 'Anything else the agencies asked for' },
+};
+
+// The three kinds of account on the platform, as shown on the sign-up page.
+export const ACCOUNT_KINDS = {
+  PRINCIPAL: { label: 'Port Authority (principal)', orgTypes: ['NPA'], selfService: false, blurb: 'The Nigerian Ports Authority runs the platform: it approves every organisation, sees every shipment, query and blocked release, and alone sees platform-wide payments.' },
+  AGENT:     { label: 'Clearing agent', orgTypes: ['FORWARDER'], selfService: true, blurb: 'Licensed customs brokers and freight forwarders who lodge declarations, request permits and pay charges for their clients.' },
+  CLIENT:    { label: 'Client (cargo owner)', orgTypes: ['IMPORTER', 'SHIPPING', 'TERMINAL', 'TRANSPORTER', 'BANK'], selfService: true, blurb: 'Importers and exporters, plus the shipping lines, terminals, hauliers and banks that serve them.' },
+};

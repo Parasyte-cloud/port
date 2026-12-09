@@ -19,5 +19,5 @@ fs.writeFileSync('dist/pcs-showcase.html', html);
 fs.writeFileSync('dist/pcs-showcase-offline.html', `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">${html.replace('<div id="app"></div>', '</head><body><div id="app"></div>')}</body></html>`);
 // Cloudflare Pages / any static host: dist/index.html plus security headers.
 fs.copyFileSync('dist/pcs-showcase-offline.html', 'dist/index.html');
-fs.writeFileSync('dist/_headers', `/*\n  X-Content-Type-Options: nosniff\n  X-Frame-Options: DENY\n  Referrer-Policy: no-referrer\n  Permissions-Policy: camera=(), microphone=(), geolocation=()\n`);
+fs.writeFileSync('dist/_headers', `/*\n  X-Content-Type-Options: nosniff\n  X-Frame-Options: DENY\n  Referrer-Policy: no-referrer\n  Permissions-Policy: camera=(self), microphone=(), geolocation=()\n`);
 console.log(`dist/pcs-showcase.html ${(html.length / 1024).toFixed(0)} KB`);
